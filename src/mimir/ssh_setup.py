@@ -13,7 +13,9 @@ import stat
 import subprocess
 from pathlib import Path
 
-SSH_DIR = Path(__file__).parent / ".ssh"
+# Project root: src/mimir/ → src/ → project root
+ROOT_DIR = Path(__file__).parent.parent.parent
+SSH_DIR = ROOT_DIR / ".ssh"
 PRIVATE_KEY = SSH_DIR / "id_ed25519"
 PUBLIC_KEY = SSH_DIR / "id_ed25519.pub"
 
@@ -40,7 +42,7 @@ def setup() -> None:
             "-t", "ed25519",
             "-f", str(PRIVATE_KEY),
             "-N", "",           # no passphrase
-            "-C", "code-qa-agent",
+            "-C", "mimir",
         ],
         capture_output=True,
         text=True,

@@ -1,13 +1,13 @@
 """
-Code Q&A Agent — agentic loop, protocol-agnostic.
+Mimir — agentic loop, protocol-agnostic.
 Actual LLM calls are delegated to llm_client.py (Anthropic or OpenAI).
 """
 import asyncio
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from llm_client import create_client
-from tools import TOOL_DEFINITIONS, execute_tool
+from .llm_client import create_client
+from .tools import TOOL_DEFINITIONS, execute_tool
 
 SYSTEM_PROMPT = """You are a technical assistant helping support engineers understand source code.
 

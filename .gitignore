@@ -18,11 +18,17 @@ lib64/
 .eggs/
 
 # Virtual environments
-.env
 .venv
 env/
 venv/
 ENV/
+
+# uv
+.uv/
+uv.lock
+
+# Secrets / runtime config
+.env
 
 # IDE
 .idea/
@@ -40,6 +46,10 @@ logs/
 .env.*.local
 secrets.yml
 secrets.yaml
+
+# dist / build artifacts
+dist/
+*.egg-info/
 
 # Node (frontend)
 frontend/node_modules/

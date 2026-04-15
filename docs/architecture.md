@@ -1,4 +1,4 @@
-# Code Q&A Agent — 架构文档
+# Mimir — 架构文档
 
 ## 项目简介
 
@@ -9,17 +9,23 @@
 ## 目录结构
 
 ```
-code-qa-agent/
-├── server.py        # HTTP + WebSocket 服务器（FastAPI）
-├── agent.py         # Agentic loop 核心逻辑
-├── llm_client.py    # LLM 协议适配层（Anthropic / OpenAI）
-├── tools.py         # 工具实现（git、文件系统）
-├── ssh_setup.py     # SSH 密钥自动生成与管理
-├── projects.yml     # 项目名 → 仓库地址 配置
-├── .env             # 运行时配置（API Key、模型等）
+mimir/
+├── src/
+│   └── mimir/
+│       ├── __init__.py
+│       ├── server.py        # HTTP + WebSocket 服务器（FastAPI）
+│       ├── agent.py         # Agentic loop 核心逻辑
+│       ├── llm_client.py    # LLM 协议适配层（Anthropic / OpenAI）
+│       ├── tools.py         # 工具实现（git、文件系统）
+│       └── ssh_setup.py     # SSH 密钥自动生成与管理
 ├── frontend/
-│   └── index.html   # Web Chat UI（单文件）
-└── .ssh/            # 自动生成的 SSH 密钥（.gitignore 已排除）
+│   └── index.html           # Web Chat UI（单文件）
+├── docs/
+│   └── architecture.md      # 本文档
+├── pyproject.toml           # 项目依赖与构建配置（uv）
+├── projects.yml             # 项目名 → 仓库地址 配置
+├── .env                     # 运行时配置（API Key、模型等）
+└── .ssh/                    # 自动生成的 SSH 密钥（.gitignore 已排除）
 ```
 
 ---
@@ -159,7 +165,7 @@ Agent 可以调用的 6 个工具，全部基于本地文件系统和 git 命令
 | 首次启动（`.ssh/id_ed25519` 不存在） | 自动生成 ed25519 密钥对，打印公钥 |
 | 后续启动 | 静默复用已有密钥，不打印任何内容 |
 
-密钥存放位置：`code-qa-agent/.ssh/`（已加入 `.gitignore`）
+密钥存放位置：项目根目录 `.ssh/`（已加入 `.gitignore`）
 
 ---
 
@@ -242,15 +248,4 @@ CODE_CACHE_DIR=/data/code-cache
      → done 事件
 
 4. 前端实时渲染每一步的工具调用和最终回答
-```
-
----
-
-## 启动方式
-
-```bash
-conda activate code-qa
-cd code-qa-agent
-python server.py
-# 访问 http://localhost:8000
 ```

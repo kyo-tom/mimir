@@ -1,5 +1,5 @@
 """
-FastAPI server with WebSocket endpoint for the Code Q&A Agent.
+FastAPI server with WebSocket endpoint for Mimir Code Q&A Agent.
 """
 import json
 import os
@@ -13,13 +13,15 @@ from fastapi.staticfiles import StaticFiles
 
 load_dotenv()
 
-from ssh_setup import setup as setup_ssh
+from .ssh_setup import setup as setup_ssh
 setup_ssh()
 
-app = FastAPI(title="Code Q&A Agent")
+app = FastAPI(title="Mimir Code Q&A Agent")
 
-FRONTEND_DIR = Path(__file__).parent / "frontend"
-PROJECTS_FILE = Path(__file__).parent / "projects.yml"
+# Project root: src/mimir/ → src/ → project root
+ROOT_DIR = Path(__file__).parent.parent.parent
+FRONTEND_DIR = ROOT_DIR / "frontend"
+PROJECTS_FILE = ROOT_DIR / "projects.yml"
 app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
@@ -63,7 +65,7 @@ async def websocket_ask(ws: WebSocket):
             await ws.close()
             return
 
-        from agent import run_agent
+        from .agent import run_agent
 
         async for event in run_agent(repo_url, project_name, git_ref, question):
             await ws.send_json(event)
@@ -77,6 +79,10 @@ async def websocket_ask(ws: WebSocket):
             pass
 
 
-if __name__ == "__main__":
+def main():
     import uvicorn
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("mimir.server:app", host="0.0.0.0", port=8000, reload=True)
+
+
+if __name__ == "__main__":
+    main()

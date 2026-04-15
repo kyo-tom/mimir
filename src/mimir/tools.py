@@ -6,7 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from ssh_setup import get_env as _ssh_env
+from .ssh_setup import get_env as _ssh_env
 
 CODE_CACHE_DIR = Path(os.environ.get("CODE_CACHE_DIR", Path.home() / "code-cache"))
 
