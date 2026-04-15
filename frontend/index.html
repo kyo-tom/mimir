@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>代码问答助手</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: #0f1117;
+    color: #e2e8f0;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  header {
+    padding: 16px 24px;
+    border-bottom: 1px solid #1e2533;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: #0f1117;
+  }
+  header h1 { font-size: 18px; font-weight: 600; color: #f8fafc; }
+  header span { font-size: 13px; color: #64748b; }
+
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    max-width: 900px;
+    width: 100%;
+    margin: 0 auto;
+    padding: 0 16px;
+    overflow: hidden;
+  }
+
+  /* ── Input form ── */
+  .form-panel {
+    padding: 20px 0 12px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .form-panel .full { grid-column: 1 / -1; }
+  label { display: block; font-size: 12px; color: #94a3b8; margin-bottom: 4px; }
+  input, textarea {
+    width: 100%;
+    background: #1a1f2e;
+    border: 1px solid #2d3748;
+    border-radius: 8px;
+    color: #e2e8f0;
+    padding: 9px 12px;
+    font-size: 14px;
+    outline: none;
+    transition: border-color .15s;
+  }
+  input:focus, textarea:focus, select:focus { border-color: #4f8ef7; }
+  textarea { resize: vertical; min-height: 72px; font-family: inherit; }
+  select {
+    width: 100%;
+    background: #1a1f2e;
+    border: 1px solid #2d3748;
+    border-radius: 8px;
+    color: #e2e8f0;
+    padding: 9px 12px;
+    font-size: 14px;
+    outline: none;
+    transition: border-color .15s;
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%2364748b' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 12px center;
+    cursor: pointer;
+  }
+  select option { background: #1a1f2e; }
+
+  .btn-row { grid-column: 1 / -1; display: flex; gap: 8px; }
+  button {
+    padding: 9px 20px;
+    border-radius: 8px;
+    border: none;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: opacity .15s;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #askBtn { background: #4f8ef7; color: #fff; }
+  #askBtn:hover:not(:disabled) { background: #3b7de8; }
+  #clearBtn { background: #1e2533; color: #94a3b8; }
+  #clearBtn:hover { background: #252d3d; }
+
+  /* ── Chat output ── */
+  .chat {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 0 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .msg {
+    border-radius: 10px;
+    padding: 12px 16px;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .msg-user {
+    background: #1a2540;
+    border: 1px solid #2d3f60;
+    align-self: flex-end;
+    max-width: 80%;
+  }
+  .msg-user .label { font-size: 11px; color: #64748b; margin-bottom: 4px; }
+
+  .msg-tool {
+    background: #111827;
+    border: 1px solid #1e2533;
+    font-size: 13px;
+  }
+  .tool-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 500;
+    color: #a78bfa;
+    margin-bottom: 4px;
+  }
+  .tool-header .icon { font-size: 15px; }
+  .tool-input { color: #94a3b8; font-family: monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  .tool-result {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid #1e2533;
+    color: #6ee7b7;
+    font-family: monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 120px;
+    overflow-y: auto;
+  }
+  .tool-pending { color: #fbbf24; font-style: italic; font-size: 12px; margin-top: 4px; }
+
+  .msg-answer {
+    background: #0f2027;
+    border: 1px solid #1e3a4a;
+  }
+  .msg-answer .label { font-size: 11px; color: #38bdf8; margin-bottom: 6px; font-weight: 500; }
+  .answer-body { white-space: pre-wrap; word-break: break-word; }
+
+  /* markdown-ish code blocks */
+  .answer-body code {
+    background: #1a2535;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    color: #7dd3fc;
+  }
+  .answer-body pre {
+    background: #1a2535;
+    border: 1px solid #253045;
+    border-radius: 8px;
+    padding: 12px;
+    overflow-x: auto;
+    margin: 8px 0;
+  }
+  .answer-body pre code { background: none; padding: 0; }
+
+  .msg-error {
+    background: #1f0e0e;
+    border: 1px solid #5c1f1f;
+    color: #fca5a5;
+  }
+
+  .spinner {
+    display: inline-block;
+    width: 14px; height: 14px;
+    border: 2px solid #4f8ef740;
+    border-top-color: #4f8ef7;
+    border-radius: 50%;
+    animation: spin .7s linear infinite;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .status-bar {
+    font-size: 12px;
+    color: #64748b;
+    padding: 4px 0 8px;
+    min-height: 24px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>代码问答助手</h1>
+    <span>自动 clone 源码 · 理解参数 · 回答使用问题</span>
+  </div>
+</header>
+
+<div class="main">
+  <div class="form-panel">
+    <div>
+      <label>项目名称</label>
+      <select id="projectSelect">
+        <option value="">加载中...</option>
+      </select>
+    </div>
+    <div>
+      <label>Git Tag / Branch</label>
+      <input id="gitRef" placeholder="v1.12.5 或 master" value="">
+    </div>
+    <div class="full" id="repoUrlRow">
+      <label>Git 仓库地址 <span style="color:#64748b;font-weight:400">（选择已配置项目后自动填入）</span></label>
+      <input id="repoUrl" placeholder="git@gitlab.yourcompany.com:org/project.git" value="">
+    </div>
+    <div class="full">
+      <label>你的问题</label>
+      <textarea id="question" placeholder="jdbcUrl 参数的作用是什么？怎么配置 MySQL 连接？"></textarea>
+    </div>
+    <div class="btn-row">
+      <button id="askBtn">提问</button>
+      <button id="clearBtn">清空记录</button>
+    </div>
+  </div>
+
+  <div class="status-bar" id="statusBar"></div>
+  <div class="chat" id="chat"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let ws = null;
+let currentAnswerEl = null;
+let currentAnswerText = '';
+let currentToolEl = null;
+let projects = {};  // { name: repoUrl }
+
+// ── Load projects from server ──
+async function loadProjects() {
+  try {
+    const res = await fetch('/api/projects');
+    projects = await res.json();
+  } catch (e) {
+    projects = {};
+  }
+
+  const sel = $('projectSelect');
+  sel.innerHTML = '';
+
+  const names = Object.keys(projects);
+  if (names.length > 0) {
+    names.forEach(name => {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      sel.appendChild(opt);
+    });
+  }
+
+  // Always add a manual entry option
+  const manualOpt = document.createElement('option');
+  manualOpt.value = '__manual__';
+  manualOpt.textContent = '── 手动输入 ──';
+  sel.appendChild(manualOpt);
+
+  // Trigger initial selection
+  handleProjectSelect();
+}
+
+function handleProjectSelect() {
+  const sel = $('projectSelect');
+  const name = sel.value;
+  const repoUrlInput = $('repoUrl');
+  const repoUrlRow = $('repoUrlRow');
+
+  if (name === '__manual__' || !projects[name]) {
+    repoUrlRow.style.display = '';
+    repoUrlInput.value = '';
+    repoUrlInput.readOnly = false;
+    repoUrlInput.style.opacity = '1';
+  } else {
+    repoUrlRow.style.display = '';
+    repoUrlInput.value = projects[name];
+    repoUrlInput.readOnly = true;
+    repoUrlInput.style.opacity = '0.55';
+  }
+}
+
+$('projectSelect') && document.addEventListener('DOMContentLoaded', () => {
+  loadProjects();
+  $('projectSelect').addEventListener('change', handleProjectSelect);
+});
+
+function setStatus(text, spinning = false) {
+  $('statusBar').innerHTML = spinning
+    ? `<span class="spinner"></span>${text}`
+    : text;
+}
+
+function appendUserMsg(data) {
+  const el = document.createElement('div');
+  el.className = 'msg msg-user';
+  el.innerHTML = `
+    <div class="label">你</div>
+    <div><b>${esc(data.project_name)}</b> · <code style="background:#0e1726;padding:2px 6px;border-radius:4px;font-size:12px">${esc(data.git_ref)}</code></div>
+    <div style="margin-top:6px">${esc(data.question)}</div>
+  `;
+  $('chat').appendChild(el);
+  scrollBottom();
+}
+
+function startAnswerMsg() {
+  currentAnswerText = '';
+  const el = document.createElement('div');
+  el.className = 'msg msg-answer';
+  el.innerHTML = `<div class="label">助手回答</div><div class="answer-body"></div>`;
+  $('chat').appendChild(el);
+  currentAnswerEl = el.querySelector('.answer-body');
+  scrollBottom();
+}
+
+function appendToolMsg(tool, input) {
+  const el = document.createElement('div');
+  el.className = 'msg msg-tool';
+  const inputStr = JSON.stringify(input, null, 2);
+  el.innerHTML = `
+    <div class="tool-header">
+      <span class="icon">🔧</span>
+      <span>${esc(tool)}</span>
+    </div>
+    <div class="tool-input">${esc(inputStr)}</div>
+    <div class="tool-pending">执行中...</div>
+  `;
+  $('chat').appendChild(el);
+  currentToolEl = el;
+  scrollBottom();
+  return el;
+}
+
+function resolveToolMsg(result) {
+  if (!currentToolEl) return;
+  const pending = currentToolEl.querySelector('.tool-pending');
+  if (pending) pending.remove();
+  const resultEl = document.createElement('div');
+  resultEl.className = 'tool-result';
+  resultEl.textContent = result;
+  currentToolEl.appendChild(resultEl);
+  currentToolEl = null;
+  scrollBottom();
+}
+
+function appendError(text) {
+  const el = document.createElement('div');
+  el.className = 'msg msg-error';
+  el.textContent = '❌ ' + text;
+  $('chat').appendChild(el);
+  scrollBottom();
+}
+
+function scrollBottom() {
+  const chat = $('chat');
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function esc(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Very simple markdown renderer (code blocks + inline code)
+function renderMarkdown(text) {
+  // fenced code blocks
+  text = text.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) =>
+    `<pre><code>${esc(code.trimEnd())}</code></pre>`
+  );
+  // inline code
+  text = text.replace(/`([^`]+)`/g, (_, c) => `<code>${esc(c)}</code>`);
+  // escape remaining HTML in non-code text (already escaped by esc() above in code blocks)
+  return text;
+}
+
+$('askBtn').addEventListener('click', () => {
+  const sel = $('projectSelect');
+  const projectName = sel.value === '__manual__' ? '' : sel.value;
+  const repoUrl = $('repoUrl').value.trim();
+  const gitRef = $('gitRef').value.trim();
+  const question = $('question').value.trim();
+
+  const effectiveProject = projectName || repoUrl.split('/').pop()?.replace('.git', '') || '';
+
+  if (!gitRef || !question) { alert('请填写 Tag/Branch 和问题'); return; }
+  if (!repoUrl && !projectName) { alert('请选择项目或手动填写仓库地址'); return; }
+
+  if (ws) { ws.close(); ws = null; }
+
+  $('askBtn').disabled = true;
+  currentAnswerEl = null;
+  currentToolEl = null;
+
+  appendUserMsg({ project_name: effectiveProject, git_ref: gitRef, question });
+  setStatus('连接中...', true);
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/ask`);
+
+  ws.onopen = () => {
+    setStatus('已连接，Agent 开始工作...', true);
+    ws.send(JSON.stringify({ repo_url: repoUrl, project_name: effectiveProject, git_ref: gitRef, question }));
+  };
+
+  ws.onmessage = (e) => {
+    const event = JSON.parse(e.data);
+
+    if (event.type === 'tool_start') {
+      appendToolMsg(event.tool, event.input);
+      setStatus(`执行工具: ${event.tool}`, true);
+    }
+    else if (event.type === 'tool_end') {
+      resolveToolMsg(event.result);
+    }
+    else if (event.type === 'text_delta') {
+      if (!currentAnswerEl) startAnswerMsg();
+      currentAnswerText += event.text;
+      currentAnswerEl.innerHTML = renderMarkdown(currentAnswerText);
+      scrollBottom();
+    }
+    else if (event.type === 'done') {
+      setStatus('完成');
+      $('askBtn').disabled = false;
+      ws = null;
+    }
+    else if (event.type === 'error') {
+      appendError(event.text);
+      setStatus('出错');
+      $('askBtn').disabled = false;
+      ws = null;
+    }
+  };
+
+  ws.onerror = () => {
+    appendError('WebSocket 连接错误');
+    setStatus('连接错误');
+    $('askBtn').disabled = false;
+  };
+
+  ws.onclose = () => {
+    if ($('askBtn').disabled) {
+      setStatus('连接已关闭');
+      $('askBtn').disabled = false;
+    }
+  };
+});
+
+$('clearBtn').addEventListener('click', () => {
+  $('chat').innerHTML = '';
+  setStatus('');
+  if (ws) { ws.close(); ws = null; }
+  $('askBtn').disabled = false;
+});
+
+// Submit on Ctrl+Enter in textarea
+$('question').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    $('askBtn').click();
+  }
+});
+</script>
+</body>
+</html>

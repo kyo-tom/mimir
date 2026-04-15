@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+parts/
+var/
+sdist/
+develop-eggs/
+.installed.cfg
+lib/
+lib64/
+.eggs/
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Logs
+*.log
+logs/
+
+# Secrets / credentials
+.env.local
+.env.*.local
+secrets.yml
+secrets.yaml
+
+# Node (frontend)
+frontend/node_modules/
+frontend/.next/
+frontend/dist/
+frontend/build/
+
+# Misc
+*.tmp
+*.bak
+.ssh/
