@@ -61,3 +61,4 @@ frontend/build/
 *.tmp
 *.bak
 .ssh/
+code-cache/
