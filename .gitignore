@@ -1,34 +1,9 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-*.egg
-*.egg-info/
-dist/
-build/
-eggs/
-parts/
-var/
-sdist/
-develop-eggs/
-.installed.cfg
-lib/
-lib64/
-.eggs/
-
-# Virtual environments
-.venv
-env/
-venv/
-ENV/
-
-# uv
-.uv/
-uv.lock
-
 # Secrets / runtime config
 .env
+.env.local
+.env.*.local
+secrets.yml
+secrets.yaml
 
 # IDE
 .idea/
@@ -41,24 +16,19 @@ uv.lock
 *.log
 logs/
 
-# Secrets / credentials
-.env.local
-.env.*.local
-secrets.yml
-secrets.yaml
-
-# dist / build artifacts
-dist/
-*.egg-info/
-
-# Node (frontend)
-frontend/node_modules/
-frontend/.next/
-frontend/dist/
-frontend/build/
-
 # Misc
 *.tmp
 *.bak
+
+# Rust build artifacts
+target/
+backend/target/
+
+# Node (frontend)
+frontend/node_modules/
+frontend-dist/
+
+# Runtime data
 .ssh/
 code-cache/
+mimir_history.db
