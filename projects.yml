@@ -1,5 +1,0 @@
-# 项目配置文件
-# 格式：项目名 -> git 仓库地址（支持 SSH 或 HTTPS）
-
-projects:
-  chunjun: ssh://git@gitlab.prod.dtstack.cn:10022/dt-insight-engine/flinkx.git
