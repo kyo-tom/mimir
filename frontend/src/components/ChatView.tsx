@@ -131,7 +131,13 @@ export default function ChatView({ turns }: Props) {
           选择项目和版本，输入你的问题，助手将自动检索源码并给出解答。
         </p>
         <div className="mt-6 flex flex-wrap gap-2 justify-center">
-          {['jdbcUrl 参数怎么配置？', 'poolSize 的作用是什么？', '这个接口在哪里实现？'].map(
+          {[
+            'MySQL 插件的 jdbcUrl 怎么配置？',
+            'StarRocks sink 的 poolSize 默认值是多少？',
+            '增量同步的 polling 逻辑在哪里实现？',
+            'Oracle reader 支持哪些参数？',
+            'Kerberos 认证怎么配置？',
+          ].map(
             (q) => (
               <span
                 key={q}
