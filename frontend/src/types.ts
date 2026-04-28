@@ -35,6 +35,7 @@ export interface HistoryItem {
   question: string
   answer: string
   created_at: number
+  pinned: boolean
 }
 
 export interface HistorySession {
@@ -44,6 +45,7 @@ export interface HistorySession {
   items: HistoryItem[]
   created_at: number  // earliest item
   updated_at: number  // latest item
+  pinned: boolean
 }
 
 export interface User {

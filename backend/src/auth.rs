@@ -40,6 +40,13 @@ pub fn verify_token(token: &str, secret: &str) -> Option<i64> {
         .map(|data| data.claims.sub)
 }
 
+pub async fn increment_login_count(pool: &SqlitePool, user_id: i64) {
+    let _ = sqlx::query("UPDATE users SET login_count = login_count + 1 WHERE id = ?")
+        .bind(user_id)
+        .execute(pool)
+        .await;
+}
+
 pub async fn ensure_admin(pool: &SqlitePool) -> Result<()> {
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = 'admin'")

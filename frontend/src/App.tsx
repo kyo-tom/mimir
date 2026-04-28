@@ -5,6 +5,7 @@ import ChatView from './components/ChatView'
 import InputBox from './components/InputBox'
 import LoginPage from './components/LoginPage'
 import ProfileModal from './components/ProfileModal'
+import StatsModal from './components/StatsModal'
 
 function makeId() {
   return Math.random().toString(36).slice(2)
@@ -25,6 +26,7 @@ export default function App() {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem(TOKEN_KEY))
   const [username, setUsername] = useState<string>(() => localStorage.getItem(USERNAME_KEY) || '')
   const [showProfile, setShowProfile] = useState(false)
+  const [showStats, setShowStats] = useState(false)
 
   const [projects, setProjects] = useState<Record<string, string>>({})
   const [history, setHistory] = useState<HistoryItem[]>([])
@@ -317,6 +319,20 @@ export default function App() {
     }
   }
 
+  async function handleDeleteSession(sessionId: string) {
+    await authFetch(`/api/history/session/${sessionId}`, { method: 'DELETE' })
+    setHistory((prev) => prev.filter((item) => item.session_id !== sessionId))
+  }
+
+  async function handlePinSession(sessionId: string, pinned: boolean) {
+    await authFetch(`/api/history/session/${sessionId}/pin`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned }),
+    })
+    setHistory((prev) => prev.map((item) => item.session_id === sessionId ? { ...item, pinned } : item))
+  }
+
   async function handleClear() {
     if (wsRef.current) {
       wsRef.current.close()
@@ -342,8 +358,11 @@ export default function App() {
         username={username}
         onNewChat={handleClear}
         onHistoryClick={handleHistoryClick}
+        onDeleteSession={handleDeleteSession}
+        onPinSession={handlePinSession}
         onLogout={handleLogout}
         onProfile={() => setShowProfile(true)}
+        onStats={() => setShowStats(true)}
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -367,6 +386,9 @@ export default function App() {
 
       {showProfile && token && (
         <ProfileModal token={token} onClose={() => setShowProfile(false)} />
+      )}
+      {showStats && token && (
+        <StatsModal token={token} username={username} onClose={() => setShowStats(false)} />
       )}
     </div>
   )

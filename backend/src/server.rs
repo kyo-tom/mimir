@@ -8,7 +8,7 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ use tower_http::services::ServeDir;
 
 use crate::agent::{AgentParams, run_agent};
 use crate::auth;
-use crate::history::{get_history, save_qa};
+use crate::history::{delete_session, get_history, get_user_stats, save_qa, set_session_pinned};
 use crate::llm_client::LlmConfig;
 use crate::state::{AppState, SessionData};
 use crate::tools::ShellCache;
@@ -32,9 +32,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/refs/{project_name}", get(api_refs))
         .route("/api/session/{session_id}/clear", get(clear_session))
         .route("/api/history", get(api_history))
+        .route("/api/history/session/{session_id}", delete(api_delete_session))
+        .route("/api/history/session/{session_id}/pin", put(api_pin_session))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/me", get(auth_me))
         .route("/api/profile/llm", get(profile_get_llm).put(profile_update_llm))
+        .route("/api/profile/stats", get(profile_stats))
         .route("/ws/ask", get(ws_ask))
         .nest_service("/static", ServeDir::new(&frontend_dir))
         .with_state(state)
@@ -148,6 +151,7 @@ async fn auth_login(
             .into_response();
     }
 
+    auth::increment_login_count(&state.db, user_id).await;
     let token = auth::create_token(user_id, &state.jwt_secret);
     Json(json!({
         "token": token,
@@ -216,6 +220,23 @@ async fn profile_update_llm(
     }
 }
 
+async fn profile_stats(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
+    match get_user_stats(&state.db, user_id).await {
+        Ok((question_count, login_count)) => Json(json!({
+            "question_count": question_count,
+            "login_count": login_count,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 // ── History ────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -246,6 +267,40 @@ async fn api_history(
     match get_history(&state.db, user_id, project, git_ref, limit).await {
         Ok(rows) => Json(Value::Array(rows)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn api_delete_session(
+    Path(session_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
+    match delete_session(&state.db, &session_id, user_id).await {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PinRequest {
+    pinned: bool,
+}
+
+async fn api_pin_session(
+    Path(session_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PinRequest>,
+) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
+    match set_session_pinned(&state.db, &session_id, user_id, body.pinned).await {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 
