@@ -8,7 +8,7 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 
 COPY src ./src
-COPY prompts ./prompts
+COPY config ./config
 RUN touch src/main.rs && cargo build --release
 
 
@@ -19,7 +19,6 @@ RUN apt-get update && apt-get install -y ca-certificates git openssh-client libs
 WORKDIR /app
 
 COPY --from=builder /app/target/release/mimir-backend ./
-COPY --from=builder /app/prompts ./prompts
 COPY config ./config
 
 RUN mkdir -p data/code-cache data/.ssh

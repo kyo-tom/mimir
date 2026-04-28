@@ -6,14 +6,14 @@ use crate::tools::{self, ShellCache};
 
 static SYSTEM_PROMPT: Lazy<String> = Lazy::new(|| {
     // Try candidate paths relative to CWD (supports running from root or backend/)
-    for path in &["./backend/prompts/system.txt", "./prompts/system.txt"] {
+    for path in &["./backend/config/system.txt", "./config/system.txt"] {
         if let Ok(content) = std::fs::read_to_string(path) {
             tracing::info!("Loaded system prompt from {path}");
             return content;
         }
     }
     tracing::warn!("system.txt not found, using built-in fallback prompt");
-    include_str!("../prompts/system.txt").to_string()
+    include_str!("../config/system.txt").to_string()
 });
 
 const TOOL_RESULT_BUDGET: usize = 40_000;
