@@ -28,7 +28,10 @@ backend/target/
 frontend/node_modules/
 frontend-dist/
 
-# Runtime data
-.ssh/
-code-cache/
-mimir_history.db
+# Runtime data (backend/data/)
+backend/data/.ssh/
+backend/data/code-cache/
+backend/data/mimir_history.db
+
+# Stray lockfiles
+backend/package-lock.json

@@ -1,0 +1,23 @@
+services:
+  mimir-be:
+    image: mimir-be
+    restart: unless-stopped
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+    volumes:
+      - ./backend/config:/app/config:ro
+      - ./backend/data:/app/data
+    expose:
+      - "8000"
+
+  mimir-fe:
+    image: mimir-fe
+    restart: unless-stopped
+    environment:
+      - BACKEND_HOST=mimir-be
+      - BACKEND_PORT=8000
+    ports:
+      - "8123:80"
+    depends_on:
+      - mimir-be
+

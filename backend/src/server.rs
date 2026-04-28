@@ -6,17 +6,21 @@ use axum::{
         State, Query, Path,
         ws::{WebSocket, WebSocketUpgrade, Message},
     },
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
 use crate::agent::{AgentParams, run_agent};
+use crate::auth;
 use crate::history::{get_history, save_qa};
+use crate::llm_client::LlmConfig;
 use crate::state::{AppState, SessionData};
 use crate::tools::ShellCache;
+use crate::user;
 
 pub fn create_router(state: Arc<AppState>) -> Router {
     let frontend_dir = std::env::var("MIMIR_FRONTEND_DIR")
@@ -28,6 +32,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/refs/{project_name}", get(api_refs))
         .route("/api/session/{session_id}/clear", get(clear_session))
         .route("/api/history", get(api_history))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/profile/llm", get(profile_get_llm).put(profile_update_llm))
         .route("/ws/ask", get(ws_ask))
         .nest_service("/static", ServeDir::new(&frontend_dir))
         .with_state(state)
@@ -39,7 +46,7 @@ async fn index() -> Response {
     let path = format!("{frontend_dir}/index.html");
     match tokio::fs::read_to_string(&path).await {
         Ok(html) => axum::response::Html(html).into_response(),
-        Err(_) => (axum::http::StatusCode::NOT_FOUND, "index.html not found").into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "index.html not found").into_response(),
     }
 }
 
@@ -47,13 +54,12 @@ fn find_projects_file() -> String {
     if let Ok(p) = std::env::var("MIMIR_PROJECTS_FILE") {
         return p;
     }
-    // Try CWD, then parent (for when running from backend/ subdir)
-    for candidate in &["./projects.yml", "../projects.yml"] {
+    for candidate in &["./config/projects.yml", "./projects.yml"] {
         if std::path::Path::new(candidate).exists() {
             return candidate.to_string();
         }
     }
-    "./projects.yml".to_string()
+    "./config/projects.yml".to_string()
 }
 
 fn load_projects() -> std::collections::HashMap<String, String> {
@@ -77,6 +83,15 @@ fn load_projects() -> std::collections::HashMap<String, String> {
     map
 }
 
+fn extract_user_id(headers: &HeaderMap, secret: &str) -> Option<i64> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    auth::verify_token(token, secret)
+}
+
 async fn api_projects() -> Json<Value> {
     Json(json!(load_projects()))
 }
@@ -96,6 +111,113 @@ async fn clear_session(
     Json(json!({"ok": true}))
 }
 
+// ── Auth endpoints ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<LoginRequest>,
+) -> impl IntoResponse {
+    let Some((user_id, password_hash, user)) =
+        user::get_user_by_username(&state.db, &body.username).await
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid credentials"})),
+        )
+            .into_response();
+    };
+
+    let password = body.password.clone();
+    let is_valid = tokio::task::spawn_blocking(move || {
+        auth::verify_password(&password, &password_hash)
+    })
+    .await
+    .unwrap_or(false);
+
+    if !is_valid {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid credentials"})),
+        )
+            .into_response();
+    }
+
+    let token = auth::create_token(user_id, &state.jwt_secret);
+    Json(json!({
+        "token": token,
+        "user": {
+            "id": user.id,
+            "username": user.username,
+        }
+    }))
+    .into_response()
+}
+
+async fn auth_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
+    match user::get_user_by_id(&state.db, user_id).await {
+        Some(u) => Json(json!({"id": u.id, "username": u.username})).into_response(),
+        None => (StatusCode::UNAUTHORIZED, Json(json!({"error": "User not found"}))).into_response(),
+    }
+}
+
+// ── Profile endpoints ──────────────────────────────────────────────────────────
+
+async fn profile_get_llm(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
+    match user::get_user_by_id(&state.db, user_id).await {
+        Some(u) => {
+            let cfg = u.to_llm_config();
+            Json(json!({
+                "protocol": cfg.protocol,
+                "api_key": cfg.api_key,
+                "model": cfg.model,
+                "base_url": cfg.base_url,
+            }))
+            .into_response()
+        }
+        None => {
+            (StatusCode::UNAUTHORIZED, Json(json!({"error": "User not found"}))).into_response()
+        }
+    }
+}
+
+async fn profile_update_llm(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(config): Json<LlmConfig>,
+) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
+    match user::update_llm_config(&state.db, user_id, &config).await {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+// ── History ────────────────────────────────────────────────────────────────────
+
 #[derive(Deserialize)]
 struct HistoryQuery {
     #[serde(default)]
@@ -106,20 +228,28 @@ struct HistoryQuery {
     limit: i64,
 }
 
-fn default_limit() -> i64 { 50 }
+fn default_limit() -> i64 {
+    50
+}
 
 async fn api_history(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<HistoryQuery>,
 ) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
     let project = if params.project.is_empty() { None } else { Some(params.project.as_str()) };
     let git_ref = if params.r#ref.is_empty() { None } else { Some(params.r#ref.as_str()) };
     let limit = params.limit.min(200);
-    match get_history(&state.db, project, git_ref, limit).await {
+    match get_history(&state.db, user_id, project, git_ref, limit).await {
         Ok(rows) => Json(Value::Array(rows)).into_response(),
-        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
+
+// ── WebSocket ──────────────────────────────────────────────────────────────────
 
 async fn ws_ask(
     ws: WebSocketUpgrade,
@@ -137,7 +267,49 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     let payload: Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(e) => {
-            let _ = socket.send(Message::Text(json!({"type":"error","text": e.to_string()}).to_string().into())).await;
+            let _ = socket
+                .send(Message::Text(
+                    json!({"type":"error","text": e.to_string()}).to_string().into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    // Authenticate via token in payload
+    let token = payload["token"].as_str().unwrap_or("");
+    let Some(user_id) = auth::verify_token(token, &state.jwt_secret) else {
+        let _ = socket
+            .send(Message::Text(
+                json!({"type":"error","text":"Unauthorized: invalid or missing token"})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    // Get user's LLM config
+    let llm_config = match user::get_user_by_id(&state.db, user_id).await {
+        Some(u) => {
+            let cfg = u.to_llm_config();
+            tracing::info!(
+                user_id,
+                protocol = %cfg.protocol,
+                api_key_len = cfg.api_key.len(),
+                api_key_prefix = %if cfg.api_key.len() >= 8 { &cfg.api_key[..8] } else { &cfg.api_key },
+                model = %cfg.model,
+                base_url = %cfg.base_url,
+                "WS: using LLM config"
+            );
+            cfg
+        }
+        None => {
+            let _ = socket
+                .send(Message::Text(
+                    json!({"type":"error","text":"User not found"}).to_string().into(),
+                ))
+                .await;
             return;
         }
     };
@@ -155,11 +327,13 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     }
 
     if repo_url.is_empty() || project_name.is_empty() || git_ref.is_empty() || question.is_empty() {
-        let _ = socket.send(Message::Text(
-            json!({"type":"error","text":"Missing required fields (repo_url not found in payload or projects.yml)."})
-                .to_string()
-                .into(),
-        )).await;
+        let _ = socket
+            .send(Message::Text(
+                json!({"type":"error","text":"Missing required fields (repo_url not found in payload or projects.yml)."})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
         return;
     }
 
@@ -172,7 +346,6 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                 if data.git_ref == git_ref {
                     (Some(data.messages.clone()), data.cache.clone())
                 } else {
-                    // Branch changed — reset session context but keep cache
                     (None, data.cache.clone())
                 }
             } else {
@@ -189,12 +362,12 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         git_ref: git_ref.clone(),
         question: question.clone(),
         initial_messages,
+        llm_config,
     };
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let cache_ref = shell_cache.clone();
 
-    // Run agent in a separate task
     let agent_handle = tokio::spawn(async move {
         let cache = cache_ref.as_ref();
         run_agent(params, event_tx, Some(cache)).await
@@ -202,6 +375,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
 
     // Forward events to WebSocket, accumulate answer
     let mut answer_parts: Vec<String> = Vec::new();
+    let mut client_disconnected = false;
     while let Some(event) = event_rx.recv().await {
         if event["type"].as_str() == Some("text_delta") {
             if let Some(text) = event["text"].as_str() {
@@ -209,11 +383,18 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
             }
         }
         if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+            client_disconnected = true;
             break;
         }
     }
 
-    let out_messages = agent_handle.await.unwrap_or_default();
+    // If client disconnected early, abort the agent and skip session save
+    let out_messages = if client_disconnected {
+        agent_handle.abort();
+        vec![]
+    } else {
+        agent_handle.await.unwrap_or_default()
+    };
 
     // Persist session
     if !session_id.is_empty() && !out_messages.is_empty() {
@@ -234,7 +415,10 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     if !answer.is_empty() {
         let pool = state.db.clone();
         tokio::spawn(async move {
-            if let Err(e) = save_qa(&pool, &project_name, &git_ref, &question, &answer).await {
+            if let Err(e) =
+                save_qa(&pool, &session_id, &project_name, &git_ref, &question, &answer, user_id)
+                    .await
+            {
                 tracing::warn!("Failed to save history: {e}");
             }
         });

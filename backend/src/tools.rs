@@ -15,12 +15,7 @@ pub fn code_cache_dir() -> PathBuf {
     if let Ok(d) = std::env::var("CODE_CACHE_DIR") {
         return PathBuf::from(d);
     }
-    // Prefer project root (parent dir) when running from backend/ subdir
-    let parent = PathBuf::from("../code-cache");
-    if parent.parent().map(|p| p.join("projects.yml").exists()).unwrap_or(false) {
-        return parent;
-    }
-    PathBuf::from("./code-cache")
+    PathBuf::from("./data/code-cache")
 }
 
 fn repo_path(project_name: &str) -> PathBuf {
@@ -28,7 +23,14 @@ fn repo_path(project_name: &str) -> PathBuf {
 }
 
 fn ssh_private_key() -> PathBuf {
-    PathBuf::from("./.ssh/id_ed25519")
+    if let Ok(p) = std::env::var("SSH_PRIVATE_KEY") {
+        return PathBuf::from(p);
+    }
+    // Use absolute path so git subprocesses can resolve it regardless of their CWD
+    let relative = PathBuf::from("data/.ssh/id_ed25519");
+    std::env::current_dir()
+        .map(|cwd| cwd.join(&relative))
+        .unwrap_or(relative)
 }
 
 fn git_ssh_command() -> String {
@@ -40,7 +42,7 @@ fn git_ssh_command() -> String {
 }
 
 pub fn ssh_setup() {
-    let ssh_dir = PathBuf::from("./.ssh");
+    let ssh_dir = ssh_private_key().parent().unwrap_or(std::path::Path::new("./data/.ssh")).to_path_buf();
     let private_key = ssh_dir.join("id_ed25519");
     let public_key = ssh_dir.join("id_ed25519.pub");
 
@@ -104,8 +106,8 @@ fn has_output_redirection(cmd: &str) -> bool {
         if i + 1 < len && bytes[i + 1] == b'=' {
             continue;
         }
-        // Skip ->, =>, !>, <>
-        if i > 0 && matches!(bytes[i - 1], b'-' | b'=' | b'!' | b'<') {
+        // Skip ->, =>, !>, <>, and N> (file descriptor redirections like 2>/dev/null)
+        if i > 0 && matches!(bytes[i - 1], b'-' | b'=' | b'!' | b'<' | b'0'..=b'9') {
             continue;
         }
         return true;
@@ -457,6 +459,7 @@ async fn get_refs_remote(url: &str) -> (Vec<String>, Vec<String>) {
     // git ls-remote --heads --tags outputs: "<sha>\trefs/heads/<name>" or "<sha>\trefs/tags/<name>"
     let out = Command::new("git")
         .args(["ls-remote", "--heads", "--tags", url])
+        .env("GIT_SSH_COMMAND", git_ssh_command())
         .output()
         .await;
 

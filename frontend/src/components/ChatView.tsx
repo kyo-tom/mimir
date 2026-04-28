@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { marked } from 'marked'
 import { AlertCircle } from 'lucide-react'
 import type { ChatTurn } from '../types'
@@ -35,6 +35,24 @@ function UserTurn({ turn }: { turn: ChatTurn }) {
   )
 }
 
+function ThinkingIndicator({ startedAt }: { startedAt?: number }) {
+  const [elapsed, setElapsed] = useState(0)
+
+  useEffect(() => {
+    if (!startedAt) return
+    const id = setInterval(() => setElapsed(Math.floor((Date.now() - startedAt) / 1000)), 500)
+    return () => clearInterval(id)
+  }, [startedAt])
+
+  if (!startedAt) return <div className="cursor-blink text-stone-300 text-sm">等待模型响应...</div>
+  return (
+    <div className="cursor-blink text-stone-400 text-sm">
+      正在思考
+      <span className="text-stone-300 ml-1 font-mono text-xs">{elapsed}s</span>
+    </div>
+  )
+}
+
 function AssistantTurn({ turn }: { turn: ChatTurn }) {
   const html = turn.answer ? (marked.parse(turn.answer) as string) : ''
 
@@ -59,14 +77,21 @@ function AssistantTurn({ turn }: { turn: ChatTurn }) {
           </div>
         )}
 
+        {/* Thinking indicator — shown whenever LLM is being called */}
+        {turn.isWaitingLlm && (
+          <div className={turn.toolCalls?.length ? 'mt-3' : ''}>
+            <ThinkingIndicator startedAt={turn.llmStartedAt} />
+          </div>
+        )}
+
         {/* Answer */}
         {turn.answer ? (
           <div
             className={`prose-mimir ${turn.streaming ? 'cursor-blink' : ''}`}
             dangerouslySetInnerHTML={{ __html: html }}
           />
-        ) : turn.streaming ? (
-          <div className="cursor-blink text-stone-300 text-sm">思考中</div>
+        ) : !turn.streaming && !turn.isWaitingLlm && !turn.toolCalls?.length ? (
+          <p className="text-sm text-stone-300">（未收到回答）</p>
         ) : null}
       </div>
     </div>

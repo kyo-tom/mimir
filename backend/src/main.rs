@@ -1,9 +1,11 @@
 mod agent;
+mod auth;
 mod history;
 mod llm_client;
 mod server;
 mod state;
 mod tools;
+mod user;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,6 +25,7 @@ async fn main() -> Result<()> {
     tools::ssh_setup();
 
     let pool = history::init_db().await?;
+    auth::ensure_admin(&pool).await?;
     let state = Arc::new(state::AppState::new(pool));
 
     // Background cleanup every hour

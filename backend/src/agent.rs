@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 use once_cell::sync::Lazy;
-use crate::llm_client::{create_client, ContentBlock};
+use crate::llm_client::{create_client_from_config, ContentBlock, LlmConfig};
 use crate::tools::{self, ShellCache};
 
 static SYSTEM_PROMPT: Lazy<String> = Lazy::new(|| {
@@ -21,14 +21,18 @@ const CONCURRENT_SAFE_TOOLS: &[&str] = &["run_shell", "git_list_tags", "git_chec
 
 fn preview(s: &str, limit: usize) -> String {
     if s.len() > limit {
-        format!("{}...", &s[..limit])
+        let cut = s.char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| i < limit)
+            .last()
+            .unwrap_or(0);
+        format!("{}...", &s[..cut])
     } else {
         s.to_string()
     }
 }
 
 fn apply_tool_result_budget(messages: &[Value]) -> Vec<Value> {
-    // Collect all tool_result positions (msg_idx, block_idx, block)
     let mut all_results: Vec<(usize, usize, &Value)> = Vec::new();
     for (i, msg) in messages.iter().enumerate() {
         if msg["role"].as_str() != Some("user") {
@@ -47,7 +51,6 @@ fn apply_tool_result_budget(messages: &[Value]) -> Vec<Value> {
         return messages.to_vec();
     }
 
-    // Newest-to-oldest: mark which fit in budget
     let mut chars_used = 0usize;
     let mut keep = std::collections::HashSet::new();
     for (i, j, block) in all_results.iter().rev() {
@@ -58,7 +61,6 @@ fn apply_tool_result_budget(messages: &[Value]) -> Vec<Value> {
         }
     }
 
-    // Build tool_use_id → command lookup
     let mut tid_to_cmd: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for msg in messages.iter() {
         if msg["role"].as_str() != Some("assistant") {
@@ -79,7 +81,6 @@ fn apply_tool_result_budget(messages: &[Value]) -> Vec<Value> {
         }
     }
 
-    // Rebuild messages
     let mut result = Vec::new();
     for (i, msg) in messages.iter().enumerate() {
         if msg["role"].as_str() != Some("user") || !msg["content"].is_array() {
@@ -122,6 +123,7 @@ pub struct AgentParams {
     pub git_ref: String,
     pub question: String,
     pub initial_messages: Option<Vec<Value>>,
+    pub llm_config: LlmConfig,
 }
 
 /// Run the agentic loop, sending events to `event_tx`.
@@ -137,6 +139,7 @@ pub async fn run_agent(
             messages
         }
         Err(e) => {
+            tracing::error!("Agent error: {:#}", e);
             let _ = event_tx.send(json!({"type": "error", "text": e.to_string()}));
             vec![]
         }
@@ -148,7 +151,7 @@ async fn run_agent_inner(
     event_tx: &UnboundedSender<Value>,
     shell_cache: Option<&ShellCache>,
 ) -> anyhow::Result<Vec<Value>> {
-    let client = create_client();
+    let client = create_client_from_config(&params.llm_config);
     let tool_defs = tools::tool_definitions();
 
     let mut messages: Vec<Value> = if let Some(initial) = params.initial_messages {
@@ -169,6 +172,7 @@ async fn run_agent_inner(
 
     loop {
         let trimmed = apply_tool_result_budget(&messages);
+        let _ = event_tx.send(json!({"type": "llm_start"}));
         let response = client.chat(&trimmed, &tool_defs, SYSTEM_PROMPT.as_str()).await?;
 
         let tool_use_blocks: Vec<_> = response
@@ -176,6 +180,12 @@ async fn run_agent_inner(
             .iter()
             .filter_map(|b| if let ContentBlock::ToolUse(t) = b { Some(t) } else { None })
             .collect();
+
+        tracing::info!(
+            stop_reason = %response.stop_reason,
+            tool_calls = tool_use_blocks.len(),
+            "LLM response"
+        );
 
         // Emit text only on final turn (no tool calls)
         if tool_use_blocks.is_empty() {
@@ -186,7 +196,6 @@ async fn run_agent_inner(
             }
         }
 
-        // Store assistant turn as plain dicts (preserve thinking blocks for multi-turn)
         let assistant_content: Vec<Value> = response
             .content
             .iter()
@@ -206,7 +215,6 @@ async fn run_agent_inner(
             break;
         }
 
-        // Split into serial (clone) and parallel
         let clone_blocks: Vec<_> = tool_use_blocks
             .iter()
             .filter(|b| !CONCURRENT_SAFE_TOOLS.contains(&b.name.as_str()))
@@ -241,7 +249,6 @@ async fn run_agent_inner(
                 loop {
                     tokio::select! {
                         res = &mut clone_fut => {
-                            // drain remaining progress
                             while let Ok(msg) = progress_rx.try_recv() {
                                 let _ = event_tx.send(json!({"type": "progress", "text": msg}));
                             }
@@ -282,7 +289,6 @@ async fn run_agent_inner(
             }));
         }
 
-        // Apply shell cache
         let mut cache_checked: Vec<(String, Option<String>)> = Vec::new();
         for tb in &parallel_blocks {
             if tb.name == "run_shell" {
@@ -318,7 +324,6 @@ async fn run_agent_inner(
 
         let uncached: Vec<(String, String)> = futures::future::join_all(uncached_futs).await;
 
-        // Cache successful run_shell results
         for (id, res) in &uncached {
             if let Some(pos) = parallel_blocks.iter().position(|b| &b.id == id) {
                 let tb = parallel_blocks[pos];
@@ -341,7 +346,6 @@ async fn run_agent_inner(
             parallel_results.push((id.clone(), res.clone(), false));
         }
 
-        // Emit tool_end for parallel results
         for (id, res, is_hit) in &parallel_results {
             let tb_match = parallel_blocks.iter().find(|b| &b.id == id);
             let tool_name = tb_match.map(|b| b.name.as_str()).unwrap_or("");
@@ -357,7 +361,6 @@ async fn run_agent_inner(
             results.insert(id.clone(), res.clone());
         }
 
-        // Assemble tool_results in original order
         let tool_results: Vec<Value> = tool_use_blocks
             .iter()
             .map(|tb| json!({

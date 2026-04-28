@@ -1,14 +1,24 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import type { ChatTurn, HistoryItem, WsEvent, ToolCall } from './types'
+import type { ChatTurn, HistoryItem, HistorySession, WsEvent, ToolCall } from './types'
 import Sidebar from './components/Sidebar'
 import ChatView from './components/ChatView'
 import InputBox from './components/InputBox'
+import LoginPage from './components/LoginPage'
+import ProfileModal from './components/ProfileModal'
 
 function makeId() {
   return Math.random().toString(36).slice(2)
 }
 
+const TOKEN_KEY = 'mimir_token'
+const USERNAME_KEY = 'mimir_username'
+
 export default function App() {
+  // Auth state
+  const [token, setToken] = useState<string | null>(() => localStorage.getItem(TOKEN_KEY))
+  const [username, setUsername] = useState<string>(() => localStorage.getItem(USERNAME_KEY) || '')
+  const [showProfile, setShowProfile] = useState(false)
+
   const [projects, setProjects] = useState<Record<string, string>>({})
   const [history, setHistory] = useState<HistoryItem[]>([])
 
@@ -26,9 +36,51 @@ export default function App() {
   const wsRef = useRef<WebSocket | null>(null)
   const currentAssistantId = useRef<string | null>(null)
   const pendingCacheHits = useRef<Set<string>>(new Set())
+  const tokenRef = useRef(token)
 
-  // Load projects
+  // Keep tokenRef in sync
   useEffect(() => {
+    tokenRef.current = token
+  }, [token])
+
+  function handleLogin(newToken: string, newUsername: string) {
+    localStorage.setItem(TOKEN_KEY, newToken)
+    localStorage.setItem(USERNAME_KEY, newUsername)
+    setToken(newToken)
+    setUsername(newUsername)
+  }
+
+  function handleLogout() {
+    localStorage.removeItem(TOKEN_KEY)
+    localStorage.removeItem(USERNAME_KEY)
+    setToken(null)
+    setUsername('')
+    setHistory([])
+    setTurns([])
+    if (wsRef.current) {
+      wsRef.current.close()
+      wsRef.current = null
+    }
+  }
+
+  // Authenticated fetch — returns null and logs out on 401
+  const authFetch = useCallback(async (url: string, options: RequestInit = {}) => {
+    const t = tokenRef.current
+    const headers: Record<string, string> = {
+      ...(options.headers as Record<string, string>),
+      ...(t ? { Authorization: `Bearer ${t}` } : {}),
+    }
+    const r = await fetch(url, { ...options, headers })
+    if (r.status === 401) {
+      handleLogout()
+      return null
+    }
+    return r
+  }, [])
+
+  // Load projects (no auth needed)
+  useEffect(() => {
+    if (!token) return
     fetch('/api/projects')
       .then((r) => r.json())
       .then((data: Record<string, string>) => {
@@ -40,19 +92,20 @@ export default function App() {
         }
       })
       .catch(() => {})
-  }, [])
+  }, [token])
 
   // Load history
   const loadHistory = useCallback(() => {
-    fetch('/api/history?limit=30')
-      .then((r) => r.json())
-      .then((data: HistoryItem[]) => setHistory(data))
+    if (!tokenRef.current) return
+    authFetch('/api/history?limit=30')
+      .then((r) => r?.json())
+      .then((data?: HistoryItem[]) => { if (data) setHistory(data) })
       .catch(() => {})
-  }, [])
+  }, [authFetch])
 
   useEffect(() => {
-    loadHistory()
-  }, [loadHistory])
+    if (token) loadHistory()
+  }, [token, loadHistory])
 
   // Handle project change
   function handleProjectChange(name: string) {
@@ -64,42 +117,39 @@ export default function App() {
     }
   }
 
-  // History click — fill form and render the saved Q&A
-  function handleHistoryClick(item: HistoryItem) {
-    const proj = Object.keys(projects).includes(item.project_name)
-      ? item.project_name
+  // History click — fill form and render all Q&A turns in the session
+  function handleHistoryClick(session: HistorySession) {
+    const proj = Object.keys(projects).includes(session.project_name)
+      ? session.project_name
       : '__manual__'
     setProjectName(proj)
-    setRepoUrl(proj === '__manual__' ? '' : projects[item.project_name] || '')
-    setGitRef(item.git_ref)
-    setQuestion(item.question)
+    setRepoUrl(proj === '__manual__' ? '' : projects[session.project_name] || '')
+    setGitRef(session.git_ref)
+    setQuestion(session.items[session.items.length - 1].question)
 
-    const uid = makeId()
-    const aid = makeId()
-    setTurns([
+    const newTurns: ChatTurn[] = session.items.flatMap((item) => [
       {
-        id: uid,
-        type: 'user',
+        id: makeId(),
+        type: 'user' as const,
         projectName: item.project_name,
         gitRef: item.git_ref,
         question: item.question,
       },
       {
-        id: aid,
-        type: 'assistant',
+        id: makeId(),
+        type: 'assistant' as const,
         answer: item.answer,
         streaming: false,
         toolsDone: true,
       },
     ])
+    setTurns(newTurns)
   }
 
-  // Update a specific turn
   function updateTurn(id: string, updater: (t: ChatTurn) => ChatTurn) {
     setTurns((prev) => prev.map((t) => (t.id === id ? updater(t) : t)))
   }
 
-  // Update a tool call within the current assistant turn
   function updateToolCall(
     assistantId: string,
     toolId: string,
@@ -118,9 +168,8 @@ export default function App() {
     )
   }
 
-  // Submit question
   function handleSubmit() {
-    if (isLoading) return
+    if (isLoading || !token) return
     const q = question.trim()
     const ref = gitRef.trim()
     const url = repoUrl.trim()
@@ -132,7 +181,6 @@ export default function App() {
     if (!q || !ref) return
     if (projectName === '__manual__' && !url) return
 
-    // Close existing ws
     if (wsRef.current) {
       wsRef.current.close()
       wsRef.current = null
@@ -146,7 +194,6 @@ export default function App() {
     currentAssistantId.current = assistantId
     pendingCacheHits.current = new Set()
 
-    // Add user turn
     const userTurn: ChatTurn = {
       id: turnId,
       type: 'user',
@@ -154,7 +201,6 @@ export default function App() {
       gitRef: ref,
       question: q,
     }
-    // Add assistant turn (empty, will fill via events)
     const assistantTurn: ChatTurn = {
       id: assistantId,
       type: 'assistant',
@@ -165,7 +211,6 @@ export default function App() {
     }
     setTurns((prev) => [...prev, userTurn, assistantTurn])
 
-    // Open WebSocket
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
     const ws = new WebSocket(`${proto}://${location.host}/ws/ask`)
     wsRef.current = ws
@@ -178,6 +223,7 @@ export default function App() {
           git_ref: ref,
           question: q,
           session_id: sessionId,
+          token: tokenRef.current,
         }),
       )
     }
@@ -186,7 +232,10 @@ export default function App() {
       const ev: WsEvent = JSON.parse(e.data)
       const aid = currentAssistantId.current!
 
-      if (ev.type === 'tool_start') {
+      if (ev.type === 'llm_start') {
+        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: true, llmStartedAt: Date.now() }))
+      } else if (ev.type === 'tool_start') {
+        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: false }))
         const newTool: ToolCall = {
           id: ev.id,
           tool: ev.tool,
@@ -212,7 +261,7 @@ export default function App() {
           result: ev.result,
         }))
       } else if (ev.type === 'text_delta') {
-        updateTurn(aid, (t) => ({ ...t, answer: (t.answer || '') + ev.text }))
+        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: false, answer: (t.answer || '') + ev.text }))
       } else if (ev.type === 'done') {
         updateTurn(aid, (t) => ({ ...t, streaming: false, toolsDone: true }))
         setIsLoading(false)
@@ -243,7 +292,24 @@ export default function App() {
     }
   }
 
-  // Clear session
+  function handleCancel() {
+    if (wsRef.current) {
+      wsRef.current.close()
+      wsRef.current = null
+    }
+    setIsLoading(false)
+    const aid = currentAssistantId.current
+    if (aid) {
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.id === aid && t.type === 'assistant'
+            ? { ...t, streaming: false, toolsDone: true }
+            : t,
+        ),
+      )
+    }
+  }
+
   async function handleClear() {
     if (wsRef.current) {
       wsRef.current.close()
@@ -252,21 +318,27 @@ export default function App() {
     setTurns([])
     setIsLoading(false)
     try {
-      await fetch(`/api/session/${sessionId}/clear`)
+      await authFetch(`/api/session/${sessionId}/clear`)
     } catch {}
     setSessionId(crypto.randomUUID())
   }
 
+  // Show login page if not authenticated
+  if (!token) {
+    return <LoginPage onLogin={handleLogin} />
+  }
+
   return (
     <div className="flex h-screen overflow-hidden bg-[#FAF9F6]">
-      {/* Sidebar */}
       <Sidebar
         history={history}
+        username={username}
         onNewChat={handleClear}
         onHistoryClick={handleHistoryClick}
+        onLogout={handleLogout}
+        onProfile={() => setShowProfile(true)}
       />
 
-      {/* Main */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <ChatView turns={turns} />
         <InputBox
@@ -281,9 +353,14 @@ export default function App() {
           onRepoUrlChange={setRepoUrl}
           onQuestionChange={setQuestion}
           onSubmit={handleSubmit}
+          onCancel={handleCancel}
           onClear={handleClear}
         />
       </div>
+
+      {showProfile && token && (
+        <ProfileModal token={token} onClose={() => setShowProfile(false)} />
+      )}
     </div>
   )
 }

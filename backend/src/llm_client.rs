@@ -1,5 +1,16 @@
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+// ── LlmConfig ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmConfig {
+    pub protocol: String,
+    pub api_key: String,
+    pub model: String,
+    pub base_url: String,
+}
 
 // ── Response types ────────────────────────────────────────────────────────────
 
@@ -148,14 +159,27 @@ pub struct AnthropicClient {
 
 impl AnthropicClient {
     pub fn new() -> Self {
-        let base_url = std::env::var("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+        let api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
         let model = std::env::var("ANTHROPIC_MODEL")
             .unwrap_or_else(|_| "claude-sonnet-4-6".to_string());
-        let api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+        let base_url = std::env::var("ANTHROPIC_BASE_URL")
+            .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+        Self::with_config(api_key, model, base_url)
+    }
 
+    pub fn with_config(api_key: String, model: String, base_url: String) -> Self {
+        let api_key = api_key.trim().to_string();
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-api-key", api_key.parse().unwrap_or_else(|_| reqwest::header::HeaderValue::from_static("")));
+        // Send both headers: x-api-key for official Anthropic, Authorization for proxies
+        if let Ok(v) = api_key.parse() {
+            headers.insert("x-api-key", v);
+        }
+        if let Ok(v) = format!("Bearer {api_key}").parse() {
+            headers.insert(reqwest::header::AUTHORIZATION, v);
+        }
+        if api_key.is_empty() {
+            tracing::warn!("Anthropic api_key is empty");
+        }
         headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
         headers.insert(
             reqwest::header::CONTENT_TYPE,
@@ -190,13 +214,14 @@ impl LlmClient for AnthropicClient {
             });
 
             let url = format!("{}/v1/messages", self.base_url);
+            tracing::info!(url = %url, model = %self.model, "Calling Anthropic API");
             let resp = self
                 .client
                 .post(&url)
                 .json(&body)
                 .send()
                 .await
-                .context("Anthropic API request failed")?;
+                .with_context(|| format!("Anthropic API request failed (url={})", url))?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
@@ -220,7 +245,7 @@ impl LlmClient for AnthropicClient {
                             let input = block["input"].clone();
                             content.push(ContentBlock::ToolUse(ToolUseBlock { id, name, input }));
                         }
-                        _ => {} // ignore thinking blocks and other types (matches Python behavior)
+                        _ => {}
                     }
                 }
             }
@@ -246,16 +271,20 @@ pub struct OpenAiClient {
 
 impl OpenAiClient {
     pub fn new() -> Self {
+        let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "none".to_string());
+        let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o".to_string());
         let base_url = std::env::var("OPENAI_BASE_URL")
             .unwrap_or_else(|_| "https://api.openai.com".to_string());
-        let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o".to_string());
-        let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "none".to_string());
+        Self::with_config(api_key, model, base_url)
+    }
 
+    pub fn with_config(api_key: String, model: String, base_url: String) -> Self {
+        let api_key = api_key.trim().to_string();
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {api_key}").parse().unwrap_or_else(|_| reqwest::header::HeaderValue::from_static("")),
-        );
+        match format!("Bearer {api_key}").parse() {
+            Ok(v) => { headers.insert(reqwest::header::AUTHORIZATION, v); }
+            Err(_) => tracing::warn!("OpenAI api_key contains invalid characters, header not set"),
+        };
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             "application/json".parse().unwrap(),
@@ -340,5 +369,55 @@ pub fn create_client() -> Box<dyn LlmClient> {
     match std::env::var("LLM_PROTOCOL").as_deref() {
         Ok("openai") => Box::new(OpenAiClient::new()),
         _ => Box::new(AnthropicClient::new()),
+    }
+}
+
+pub fn create_client_from_config(config: &LlmConfig) -> Box<dyn LlmClient> {
+    let protocol = if config.protocol.is_empty() {
+        std::env::var("LLM_PROTOCOL").unwrap_or_else(|_| "anthropic".to_string())
+    } else {
+        config.protocol.clone()
+    };
+
+    match protocol.as_str() {
+        "openai" => {
+            let api_key = if config.api_key.is_empty() {
+                std::env::var("OPENAI_API_KEY").unwrap_or_default()
+            } else {
+                config.api_key.clone()
+            };
+            let model = if config.model.is_empty() {
+                std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o".to_string())
+            } else {
+                config.model.clone()
+            };
+            let base_url = if config.base_url.is_empty() {
+                std::env::var("OPENAI_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.openai.com".to_string())
+            } else {
+                config.base_url.clone()
+            };
+            Box::new(OpenAiClient::with_config(api_key, model, base_url))
+        }
+        _ => {
+            let api_key = if config.api_key.is_empty() {
+                std::env::var("ANTHROPIC_API_KEY").unwrap_or_default()
+            } else {
+                config.api_key.clone()
+            };
+            let model = if config.model.is_empty() {
+                std::env::var("ANTHROPIC_MODEL")
+                    .unwrap_or_else(|_| "claude-sonnet-4-6".to_string())
+            } else {
+                config.model.clone()
+            };
+            let base_url = if config.base_url.is_empty() {
+                std::env::var("ANTHROPIC_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.anthropic.com".to_string())
+            } else {
+                config.base_url.clone()
+            };
+            Box::new(AnthropicClient::with_config(api_key, model, base_url))
+        }
     }
 }

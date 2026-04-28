@@ -1,5 +1,5 @@
 import { useRef, useEffect } from 'react'
-import { ArrowUp, RotateCcw } from 'lucide-react'
+import { ArrowUp, RotateCcw, Square } from 'lucide-react'
 import RefCombobox from './RefCombobox'
 
 interface Props {
@@ -14,6 +14,7 @@ interface Props {
   onRepoUrlChange: (v: string) => void
   onQuestionChange: (v: string) => void
   onSubmit: () => void
+  onCancel: () => void
   onClear: () => void
 }
 
@@ -29,6 +30,7 @@ export default function InputBox({
   onRepoUrlChange,
   onQuestionChange,
   onSubmit,
+  onCancel,
   onClear,
 }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -135,22 +137,28 @@ export default function InputBox({
                 <RotateCcw size={15} strokeWidth={1.8} />
               </button>
 
-              {/* Submit */}
-              <button
-                onClick={onSubmit}
-                disabled={!canSubmit}
-                className={`p-2 rounded-lg transition-all duration-150 ${
-                  canSubmit
-                    ? 'bg-terra text-white hover:bg-[#C96745] shadow-sm'
-                    : 'bg-stone-100 text-stone-300 cursor-not-allowed'
-                }`}
-              >
-                {isLoading ? (
-                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin-slow" />
-                ) : (
+              {/* Cancel / Submit */}
+              {isLoading ? (
+                <button
+                  onClick={onCancel}
+                  className="p-2 rounded-lg bg-stone-100 text-stone-500 hover:bg-stone-200 hover:text-stone-700 transition-all duration-150"
+                  title="取消"
+                >
+                  <Square size={16} strokeWidth={2} className="fill-current" />
+                </button>
+              ) : (
+                <button
+                  onClick={onSubmit}
+                  disabled={!canSubmit}
+                  className={`p-2 rounded-lg transition-all duration-150 ${
+                    canSubmit
+                      ? 'bg-terra text-white hover:bg-[#C96745] shadow-sm'
+                      : 'bg-stone-100 text-stone-300 cursor-not-allowed'
+                  }`}
+                >
                   <ArrowUp size={16} strokeWidth={2.5} />
-                )}
-              </button>
+                </button>
+              )}
             </div>
           </div>
         </div>
