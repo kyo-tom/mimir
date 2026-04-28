@@ -3,7 +3,6 @@ services:
     image: mimir-be:latest
     restart: unless-stopped
     volumes:
-      - ./backend/config:/app/config:ro
       - ./backend/data:/app/data
     expose:
       - "8000"
