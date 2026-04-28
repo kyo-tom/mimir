@@ -61,13 +61,12 @@ mimir/
 │   │   ├── auth.rs          # JWT + bcrypt
 │   │   └── user.rs          # 用户 + LLM 配置管理
 │   ├── config/
-│   │   └── projects.yml     # 项目名 → 仓库地址映射
+│   │   ├── projects.yml     # 项目名 → 仓库地址映射
+│   │   └── system.txt       # Agent 系统提示词
 │   ├── data/                # 运行时数据（.gitignore 保护）
 │   │   ├── .ssh/            #   自动生成的 SSH 密钥
 │   │   ├── code-cache/      #   克隆的仓库缓存
 │   │   └── mimir_history.db #   问答历史数据库
-│   ├── prompts/
-│   │   └── system.txt       # Agent 系统提示词
 │   ├── Cargo.toml
 │   └── Dockerfile
 ├── frontend/
@@ -98,9 +97,16 @@ cd backend && docker build -t mimir-be .
 cd ../frontend && docker build -t mimir-fe .
 ```
 
-### 2. 配置项目列表
+### 2. 配置项目列表（可选）
 
-编辑 `backend/config/projects.yml`，添加常用仓库：
+镜像内置了默认的 `projects.yml` 和 `system.txt`，可直接启动使用。
+
+如需自定义，在宿主机创建配置目录并挂载到容器：
+
+```bash
+mkdir -p backend/config
+# 编辑 backend/config/projects.yml
+```
 
 ```yaml
 projects:
@@ -108,7 +114,15 @@ projects:
   my-project: git@github.com:org/my-project.git
 ```
 
-支持 SSH 和 HTTPS 两种地址格式。也可以在界面上手动填写，无需提前配置。
+然后在 `docker-compose.yml` 的 `mimir-be` 服务下添加挂载：
+
+```yaml
+volumes:
+  - ./backend/config:/app/config:ro
+  - ./backend/data:/app/data
+```
+
+支持 SSH 和 HTTPS 两种地址格式。也可以在界面上手动填写仓库地址，无需提前配置。
 
 ### 3. 启动
 
