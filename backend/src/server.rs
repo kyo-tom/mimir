@@ -337,6 +337,36 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         return;
     }
 
+    // Prepare repository: clone/fetch + checkout + pull (with live progress)
+    {
+        let (prep_tx, mut prep_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let prep_fut = crate::tools::prepare_repo(&repo_url, &project_name, &git_ref, Some(prep_tx));
+        tokio::pin!(prep_fut);
+        let prep_result = loop {
+            tokio::select! {
+                result = &mut prep_fut => {
+                    while let Ok(msg) = prep_rx.try_recv() {
+                        let _ = socket.send(Message::Text(
+                            json!({"type": "progress", "text": msg}).to_string().into(),
+                        )).await;
+                    }
+                    break result;
+                }
+                Some(msg) = prep_rx.recv() => {
+                    let _ = socket.send(Message::Text(
+                        json!({"type": "progress", "text": msg}).to_string().into(),
+                    )).await;
+                }
+            }
+        };
+        if let Err(e) = prep_result {
+            let _ = socket.send(Message::Text(
+                json!({"type": "error", "text": e}).to_string().into(),
+            )).await;
+            return;
+        }
+    }
+
     // Extract session state; discard if git_ref changed (branch switch)
     let (initial_messages, shell_cache) = {
         let mut sessions = state.sessions.lock().unwrap();

@@ -17,7 +17,7 @@ static SYSTEM_PROMPT: Lazy<String> = Lazy::new(|| {
 });
 
 const TOOL_RESULT_BUDGET: usize = 40_000;
-const CONCURRENT_SAFE_TOOLS: &[&str] = &["run_shell", "git_list_tags", "git_checkout"];
+// All remaining tools (run_shell, git_list_tags) are safe to run in parallel.
 
 fn preview(s: &str, limit: usize) -> String {
     if s.len() > limit {
@@ -215,68 +215,12 @@ async fn run_agent_inner(
             break;
         }
 
-        let clone_blocks: Vec<_> = tool_use_blocks
-            .iter()
-            .filter(|b| !CONCURRENT_SAFE_TOOLS.contains(&b.name.as_str()))
-            .collect();
-        let parallel_blocks: Vec<_> = tool_use_blocks
-            .iter()
-            .filter(|b| CONCURRENT_SAFE_TOOLS.contains(&b.name.as_str()))
-            .collect();
-
         let mut results: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
-        // Serial: git_clone_or_update with progress
-        for tb in &clone_blocks {
-            let _ = event_tx.send(json!({
-                "type": "tool_start",
-                "id": tb.id,
-                "tool": tb.name,
-                "input": tb.input,
-                "cmd_kind": null
-            }));
-
-            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            let repo_url = tb.input["repo_url"].as_str().unwrap_or("").to_string();
-            let project_name = tb.input["project_name"].as_str().unwrap_or("").to_string();
-            let tool_name = tb.name.clone();
-            let tool_id = tb.id.clone();
-            let tool_input = tb.input.clone();
-
-            let result = if tool_name == "git_clone_or_update" {
-                let clone_fut = tools::git_clone_or_update(&repo_url, &project_name, Some(progress_tx));
-                tokio::pin!(clone_fut);
-                loop {
-                    tokio::select! {
-                        res = &mut clone_fut => {
-                            while let Ok(msg) = progress_rx.try_recv() {
-                                let _ = event_tx.send(json!({"type": "progress", "text": msg}));
-                            }
-                            break res;
-                        }
-                        Some(msg) = progress_rx.recv() => {
-                            let _ = event_tx.send(json!({"type": "progress", "text": msg}));
-                        }
-                    }
-                }
-            } else {
-                execute_single(tool_name.as_str(), &tool_input).await
-            };
-
-            let _ = event_tx.send(json!({
-                "type": "tool_end",
-                "id": tool_id,
-                "tool": tb.name,
-                "result": preview(&result, 500)
-            }));
-            results.insert(tb.id.clone(), result);
-        }
-
-        // Emit tool_start for parallel tools
-        for tb in &parallel_blocks {
+        // Emit tool_start for all tools
+        for tb in &tool_use_blocks {
             let cmd_kind = if tb.name == "run_shell" {
-                let cmd = tb.input["command"].as_str().unwrap_or("");
-                Some(tools::classify_command(cmd))
+                Some(tools::classify_command(tb.input["command"].as_str().unwrap_or("")))
             } else {
                 None
             };
@@ -289,68 +233,49 @@ async fn run_agent_inner(
             }));
         }
 
-        let mut cache_checked: Vec<(String, Option<String>)> = Vec::new();
-        for tb in &parallel_blocks {
+        // Check shell cache; collect uncached tools for parallel execution
+        let mut uncached_futs = Vec::new();
+        for tb in &tool_use_blocks {
             if tb.name == "run_shell" {
                 if let Some(cache) = shell_cache {
                     let proj = tb.input["project_name"].as_str().unwrap_or("");
                     let cmd = tb.input["command"].as_str().unwrap_or("");
-                    cache_checked.push((tb.id.clone(), cache.get(proj, cmd)));
-                } else {
-                    cache_checked.push((tb.id.clone(), None));
+                    if let Some(cached) = cache.get(proj, cmd) {
+                        let _ = event_tx.send(json!({"type": "tool_cache_hit", "id": tb.id, "tool": tb.name}));
+                        let _ = event_tx.send(json!({
+                            "type": "tool_end",
+                            "id": tb.id,
+                            "tool": tb.name,
+                            "result": preview(&cached, 500)
+                        }));
+                        results.insert(tb.id.clone(), cached);
+                        continue;
+                    }
                 }
-            } else {
-                cache_checked.push((tb.id.clone(), None));
             }
+            let name = tb.name.clone();
+            let input = tb.input.clone();
+            let id = tb.id.clone();
+            uncached_futs.push(async move { (id, execute_single(&name, &input).await) });
         }
 
-        let mut parallel_results: Vec<(String, String, bool)> = Vec::new();
-        let mut uncached_futs = Vec::new();
-        let mut uncached_ids = Vec::new();
-
-        for (i, tb) in parallel_blocks.iter().enumerate() {
-            if let Some(cached) = &cache_checked[i].1 {
-                parallel_results.push((tb.id.clone(), cached.clone(), true));
-            } else {
-                let name = tb.name.clone();
-                let input = tb.input.clone();
-                let id = tb.id.clone();
-                uncached_ids.push(id.clone());
-                uncached_futs.push(async move {
-                    (id, execute_single(&name, &input).await)
-                });
-            }
-        }
-
+        // Run uncached tools in parallel
         let uncached: Vec<(String, String)> = futures::future::join_all(uncached_futs).await;
-
         for (id, res) in &uncached {
-            if let Some(pos) = parallel_blocks.iter().position(|b| &b.id == id) {
-                let tb = parallel_blocks[pos];
-                if tb.name == "run_shell" {
-                    if let Some(cache) = shell_cache {
-                        if !res.starts_with("Blocked:") && !res.starts_with("Command failed") && !res.starts_with("Error") && !res.starts_with("(no output)") {
+            let tb_match = tool_use_blocks.iter().find(|b| &b.id == id);
+            let tool_name = tb_match.map(|b| b.name.as_str()).unwrap_or("");
+            if tool_name == "run_shell" {
+                if let Some(cache) = shell_cache {
+                    if let Some(tb) = tb_match {
+                        if !res.starts_with("Blocked:") && !res.starts_with("Command failed")
+                            && !res.starts_with("Error") && !res.starts_with("(no output)")
+                        {
                             let proj = tb.input["project_name"].as_str().unwrap_or("");
                             let cmd = tb.input["command"].as_str().unwrap_or("");
                             cache.set(proj, cmd, res.clone());
                         }
                     }
                 }
-                if tb.name == "git_checkout" {
-                    if let Some(cache) = shell_cache {
-                        let proj = tb.input["project_name"].as_str().unwrap_or("");
-                        cache.invalidate_project(proj);
-                    }
-                }
-            }
-            parallel_results.push((id.clone(), res.clone(), false));
-        }
-
-        for (id, res, is_hit) in &parallel_results {
-            let tb_match = parallel_blocks.iter().find(|b| &b.id == id);
-            let tool_name = tb_match.map(|b| b.name.as_str()).unwrap_or("");
-            if *is_hit {
-                let _ = event_tx.send(json!({"type": "tool_cache_hit", "id": id, "tool": tool_name}));
             }
             let _ = event_tx.send(json!({
                 "type": "tool_end",
@@ -377,16 +302,6 @@ async fn run_agent_inner(
 
 async fn execute_single(name: &str, input: &Value) -> String {
     match name {
-        "git_clone_or_update" => {
-            let repo_url = input["repo_url"].as_str().unwrap_or("");
-            let project_name = input["project_name"].as_str().unwrap_or("");
-            tools::git_clone_or_update(repo_url, project_name, None).await
-        }
-        "git_checkout" => {
-            let project_name = input["project_name"].as_str().unwrap_or("");
-            let git_ref = input["ref"].as_str().unwrap_or("");
-            tools::git_checkout(project_name, git_ref).await
-        }
         "git_list_tags" => {
             let project_name = input["project_name"].as_str().unwrap_or("");
             tools::git_list_tags(project_name).await

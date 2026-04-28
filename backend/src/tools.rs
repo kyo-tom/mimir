@@ -342,6 +342,55 @@ pub async fn git_checkout(project_name: &str, git_ref: &str) -> String {
     }
 }
 
+/// Prepare a repository for use: clone-or-fetch, checkout, then pull if it's a branch.
+/// Called by the WS handler before the agent loop starts.
+pub async fn prepare_repo(
+    repo_url: &str,
+    project_name: &str,
+    git_ref: &str,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<(), String> {
+    // 1. Clone or fetch latest
+    let result = git_clone_or_update(repo_url, project_name, progress_tx).await;
+    let lower = result.to_lowercase();
+    if lower.contains("failed") || lower.contains("error") || lower.contains("timed out") {
+        return Err(result);
+    }
+
+    // 2. Checkout the requested ref
+    let result = git_checkout(project_name, git_ref).await;
+    if result.starts_with("checkout failed") || result.starts_with("checkout error") || result.starts_with("Repo '") {
+        return Err(result);
+    }
+
+    // 3. Pull only if it's a branch (tags are immutable, no pull needed)
+    let repo = repo_path(project_name);
+    let ssh_cmd = git_ssh_command();
+    let is_tag = Command::new("git")
+        .args([
+            "-C", repo.to_str().unwrap(),
+            "show-ref", "--verify", "--quiet",
+            &format!("refs/tags/{git_ref}"),
+        ])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !is_tag {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            Command::new("git")
+                .args(["-C", repo.to_str().unwrap(), "pull", "--ff-only", "origin", git_ref])
+                .env("GIT_SSH_COMMAND", &ssh_cmd)
+                .output(),
+        )
+        .await;
+    }
+
+    Ok(())
+}
+
 pub async fn git_list_tags(project_name: &str) -> String {
     let repo = repo_path(project_name);
     if !repo.exists() {
@@ -492,30 +541,6 @@ async fn get_refs_remote(url: &str) -> (Vec<String>, Vec<String>) {
 
 pub fn tool_definitions() -> Vec<Value> {
     serde_json::from_str(r#"[
-      {
-        "name": "git_clone_or_update",
-        "description": "Clone a git repository if it doesn't exist locally, or fetch the latest changes if it already does. Use this before checking out a specific tag.",
-        "input_schema": {
-          "type": "object",
-          "properties": {
-            "repo_url": {"type": "string", "description": "SSH or HTTPS URL of the git repository"},
-            "project_name": {"type": "string", "description": "Short name used as the local directory name"}
-          },
-          "required": ["repo_url", "project_name"]
-        }
-      },
-      {
-        "name": "git_checkout",
-        "description": "Checkout a specific tag, branch, or commit in the local repo.",
-        "input_schema": {
-          "type": "object",
-          "properties": {
-            "project_name": {"type": "string"},
-            "ref": {"type": "string", "description": "Tag, branch, or commit hash to checkout"}
-          },
-          "required": ["project_name", "ref"]
-        }
-      },
       {
         "name": "git_list_tags",
         "description": "List all available tags in the local repository.",
