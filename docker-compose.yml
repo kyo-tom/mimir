@@ -1,6 +1,6 @@
 services:
   mimir-be:
-    image: mimir-be
+    image: hub.dtstack.com/dtstack/mimir-be:latest
     restart: unless-stopped
     environment:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
@@ -11,7 +11,7 @@ services:
       - "8000"
 
   mimir-fe:
-    image: mimir-fe
+    image: hub.dtstack.com/dtstack/mimir-fe:latest
     restart: unless-stopped
     environment:
       - BACKEND_HOST=mimir-be

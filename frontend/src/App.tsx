@@ -10,6 +10,13 @@ function makeId() {
   return Math.random().toString(36).slice(2)
 }
 
+function randomUUID(): string {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0
+    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16)
+  })
+}
+
 const TOKEN_KEY = 'mimir_token'
 const USERNAME_KEY = 'mimir_username'
 
@@ -31,7 +38,7 @@ export default function App() {
   // Chat state
   const [turns, setTurns] = useState<ChatTurn[]>([])
   const [isLoading, setIsLoading] = useState(false)
-  const [sessionId, setSessionId] = useState(() => crypto.randomUUID())
+  const [sessionId, setSessionId] = useState(() => randomUUID())
 
   const wsRef = useRef<WebSocket | null>(null)
   const currentAssistantId = useRef<string | null>(null)
@@ -320,7 +327,7 @@ export default function App() {
     try {
       await authFetch(`/api/session/${sessionId}/clear`)
     } catch {}
-    setSessionId(crypto.randomUUID())
+    setSessionId(randomUUID())
   }
 
   // Show login page if not authenticated
