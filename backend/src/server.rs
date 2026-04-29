@@ -11,6 +11,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use serde::Deserialize;
+use sqlx::Row;
 use serde_json::{json, Value};
 use tower_http::services::ServeDir;
 
@@ -35,8 +36,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/history/session/{session_id}", delete(api_delete_session))
         .route("/api/history/session/{session_id}/pin", put(api_pin_session))
         .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/register", post(auth_register))
         .route("/api/auth/me", get(auth_me))
         .route("/api/profile/llm", get(profile_get_llm).put(profile_update_llm))
+        .route("/api/profile/password", put(profile_change_password))
         .route("/api/profile/stats", get(profile_stats))
         .route("/ws/ask", get(ws_ask))
         .nest_service("/static", ServeDir::new(&frontend_dir))
@@ -163,6 +166,68 @@ async fn auth_login(
     .into_response()
 }
 
+async fn auth_register(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<LoginRequest>,
+) -> impl IntoResponse {
+    if body.username.trim().is_empty() || body.password.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "用户名和密码不能为空"})),
+        )
+            .into_response();
+    }
+
+    let password = body.password.clone();
+    let password_hash =
+        match tokio::task::spawn_blocking(move || auth::hash_password(&password)).await {
+            Ok(h) => h,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": "内部错误"})),
+                )
+                    .into_response()
+            }
+        };
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+
+    let result = sqlx::query(
+        "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(body.username.trim())
+    .bind(&password_hash)
+    .bind(ts)
+    .execute(&state.db)
+    .await;
+
+    match result {
+        Ok(r) => {
+            let user_id = r.last_insert_rowid();
+            let token = auth::create_token(user_id, &state.jwt_secret);
+            Json(json!({
+                "token": token,
+                "user": { "id": user_id, "username": body.username.trim() }
+            }))
+            .into_response()
+        }
+        Err(e) if e.to_string().contains("UNIQUE") => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "用户名已存在"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 async fn auth_me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -217,6 +282,60 @@ async fn profile_update_llm(
             Json(json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn profile_change_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<ChangePasswordRequest>,
+) -> impl IntoResponse {
+    let Some(user_id) = extract_user_id(&headers, &state.jwt_secret) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    };
+    if body.new_password.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "新密码不能为空"}))).into_response();
+    }
+
+    // Fetch current password hash
+    let row = sqlx::query("SELECT password_hash FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await;
+    let hash = match row {
+        Ok(Some(r)) => r.get::<String, _>("password_hash"),
+        _ => return (StatusCode::UNAUTHORIZED, Json(json!({"error": "用户不存在"}))).into_response(),
+    };
+
+    // Verify current password
+    let current = body.current_password.clone();
+    let valid = tokio::task::spawn_blocking(move || auth::verify_password(&current, &hash))
+        .await
+        .unwrap_or(false);
+    if !valid {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "当前密码错误"}))).into_response();
+    }
+
+    // Hash new password and update
+    let new_pw = body.new_password.clone();
+    let new_hash = match tokio::task::spawn_blocking(move || auth::hash_password(&new_pw)).await {
+        Ok(h) => h,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "内部错误"}))).into_response(),
+    };
+    match sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(&new_hash)
+        .bind(user_id)
+        .execute(&state.db)
+        .await
+    {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 

@@ -6,6 +6,7 @@ import InputBox from './components/InputBox'
 import LoginPage from './components/LoginPage'
 import ProfileModal from './components/ProfileModal'
 import StatsModal from './components/StatsModal'
+import ChangePasswordModal from './components/ChangePasswordModal'
 
 function makeId() {
   return Math.random().toString(36).slice(2)
@@ -27,6 +28,7 @@ export default function App() {
   const [username, setUsername] = useState<string>(() => localStorage.getItem(USERNAME_KEY) || '')
   const [showProfile, setShowProfile] = useState(false)
   const [showStats, setShowStats] = useState(false)
+  const [showChangePassword, setShowChangePassword] = useState(false)
 
   const [projects, setProjects] = useState<Record<string, string>>({})
   const [history, setHistory] = useState<HistoryItem[]>([])
@@ -363,6 +365,7 @@ export default function App() {
         onLogout={handleLogout}
         onProfile={() => setShowProfile(true)}
         onStats={() => setShowStats(true)}
+        onChangePassword={() => setShowChangePassword(true)}
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -389,6 +392,9 @@ export default function App() {
       )}
       {showStats && token && (
         <StatsModal token={token} username={username} onClose={() => setShowStats(false)} />
+      )}
+      {showChangePassword && token && (
+        <ChangePasswordModal token={token} onClose={() => setShowChangePassword(false)} onLogout={handleLogout} />
       )}
     </div>
   )

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { Plus, Clock, MessageSquare, LogOut, Settings, Trash2, Star, BarChart2, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { Plus, Clock, MessageSquare, LogOut, Settings, Trash2, Star, BarChart2, PanelLeftClose, PanelLeftOpen, KeyRound } from 'lucide-react'
 import type { HistoryItem, HistorySession } from '../types'
 
 interface Props {
@@ -12,6 +12,7 @@ interface Props {
   onLogout?: () => void
   onProfile?: () => void
   onStats?: () => void
+  onChangePassword?: () => void
 }
 
 function timeAgo(ts: number): string {
@@ -64,6 +65,7 @@ export default function Sidebar({
   onLogout,
   onProfile,
   onStats,
+  onChangePassword,
 }: Props) {
   const sessions = groupBySessions(history)
   const [collapsed, setCollapsed] = useState(false)
@@ -252,6 +254,15 @@ export default function Sidebar({
                   >
                     <BarChart2 size={13} className="text-[#6B6B6B]" />
                     使用统计
+                  </button>
+                )}
+                {onChangePassword && (
+                  <button
+                    onClick={() => { setMenuOpen(false); onChangePassword() }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2.5 text-xs text-[#1A1B1E] hover:bg-[#FAF9F6] transition-colors"
+                  >
+                    <KeyRound size={13} className="text-[#6B6B6B]" />
+                    修改密码
                   </button>
                 )}
               </div>
