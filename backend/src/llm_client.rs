@@ -528,52 +528,33 @@ pub fn create_client() -> Box<dyn LlmClient> {
     }
 }
 
+/// Build a client strictly from user config. No server-side env var fallback.
+/// Callers must validate that api_key and protocol are non-empty before calling this.
 pub fn create_client_from_config(config: &LlmConfig) -> Box<dyn LlmClient> {
-    let protocol = if config.protocol.is_empty() {
-        std::env::var("LLM_PROTOCOL").unwrap_or_else(|_| "anthropic".to_string())
-    } else {
-        config.protocol.clone()
-    };
+    let protocol = if config.protocol.is_empty() { "anthropic" } else { &config.protocol };
 
-    match protocol.as_str() {
+    match protocol {
         "openai" => {
-            let api_key = if config.api_key.is_empty() {
-                std::env::var("OPENAI_API_KEY").unwrap_or_default()
-            } else {
-                config.api_key.clone()
-            };
-            let model = if config.model.is_empty() {
-                std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o".to_string())
-            } else {
-                config.model.clone()
-            };
+            let model = if config.model.is_empty() { "gpt-4o".to_string() } else { config.model.clone() };
             let base_url = if config.base_url.is_empty() {
-                std::env::var("OPENAI_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.openai.com".to_string())
+                "https://api.openai.com".to_string()
             } else {
                 config.base_url.clone()
             };
-            Box::new(OpenAiClient::with_config(api_key, model, base_url))
+            Box::new(OpenAiClient::with_config(config.api_key.clone(), model, base_url))
         }
         _ => {
-            let api_key = if config.api_key.is_empty() {
-                std::env::var("ANTHROPIC_API_KEY").unwrap_or_default()
-            } else {
-                config.api_key.clone()
-            };
             let model = if config.model.is_empty() {
-                std::env::var("ANTHROPIC_MODEL")
-                    .unwrap_or_else(|_| "claude-sonnet-4-6".to_string())
+                "claude-sonnet-4-6".to_string()
             } else {
                 config.model.clone()
             };
             let base_url = if config.base_url.is_empty() {
-                std::env::var("ANTHROPIC_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.anthropic.com".to_string())
+                "https://api.anthropic.com".to_string()
             } else {
                 config.base_url.clone()
             };
-            Box::new(AnthropicClient::with_config(api_key, model, base_url))
+            Box::new(AnthropicClient::with_config(config.api_key.clone(), model, base_url))
         }
     }
 }

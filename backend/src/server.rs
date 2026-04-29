@@ -467,6 +467,16 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     let llm_config = match user::get_user_by_id(&state.db, user_id).await {
         Some(u) => {
             let cfg = u.to_llm_config();
+            if cfg.api_key.is_empty() {
+                let _ = socket
+                    .send(Message::Text(
+                        json!({"type":"error","text":"请先在左下角 Settings → LLM 配置中填写您的 API Key，再开始问答。"})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                return;
+            }
             tracing::info!(
                 user_id,
                 protocol = %cfg.protocol,
