@@ -4,7 +4,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -13,13 +13,38 @@ use tokio::process::Command;
 
 pub fn code_cache_dir() -> PathBuf {
     if let Ok(d) = std::env::var("CODE_CACHE_DIR") {
-        return PathBuf::from(d);
+        let p = PathBuf::from(d);
+        if p.is_absolute() { return p; }
+        return std::env::current_dir().unwrap_or_default().join(p);
     }
-    PathBuf::from("./data/code-cache")
+    std::env::current_dir()
+        .unwrap_or_default()
+        .join("data/code-cache")
 }
 
 fn repo_path(project_name: &str) -> PathBuf {
     code_cache_dir().join(project_name)
+}
+
+fn sanitize_ref(git_ref: &str) -> String {
+    git_ref
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+        .collect()
+}
+
+pub fn worktree_path(project_name: &str, git_ref: &str) -> PathBuf {
+    code_cache_dir().join(format!("{}__{}", project_name, sanitize_ref(git_ref)))
+}
+
+// Per-(project, ref) mutex to serialize concurrent worktree creation
+static WORKTREE_LOCKS: Lazy<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn get_worktree_lock(project_name: &str, git_ref: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = format!("{}__{}", project_name, sanitize_ref(git_ref));
+    let mut map = WORKTREE_LOCKS.lock().unwrap();
+    map.entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
 }
 
 fn ssh_private_key() -> PathBuf {
@@ -87,7 +112,7 @@ pub fn ssh_setup() {
 
 // Patterns that don't need look-around (supported by the regex crate)
 static DANGER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r">>|\brm\b|git\s+commit|git\s+push|\bchmod\b|\bsudo\b|\bcurl\b|\bwget\b").unwrap()
+    Regex::new(r">>|\brm\b|git\s+commit|git\s+push|\bchmod\b|\bsudo\b|\bcurl\b|\bwget\b|\btee\b|\bdd\b|\bsh\b|\bbash\b|\bmkdir\b|\btouch\b|\bcp\b|\bmv\b").unwrap()
 });
 
 /// Check for bare `>` redirection, excluding `>=`, `->`, `=>`, `!>`, `<>`, `>>`.
@@ -236,6 +261,16 @@ pub async fn cleanup_old_repos(days: u64) -> Result<Vec<String>> {
                         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
                         tracing::info!("Removing old repo: {name}");
                         let _ = std::fs::remove_dir_all(&path);
+                        // Remove all worktrees belonging to this project
+                        let prefix = format!("{name}__");
+                        if let Ok(siblings) = std::fs::read_dir(&cache_dir) {
+                            for sibling in siblings.flatten() {
+                                let sname = sibling.file_name().to_string_lossy().to_string();
+                                if sname.starts_with(&prefix) {
+                                    let _ = std::fs::remove_dir_all(sibling.path());
+                                }
+                            }
+                        }
                         removed.push(name);
                     }
                 }
@@ -342,33 +377,64 @@ pub async fn git_checkout(project_name: &str, git_ref: &str) -> String {
     }
 }
 
-/// Prepare a repository for use: clone-or-fetch, checkout, then pull if it's a branch.
-/// Called by the WS handler before the agent loop starts.
+/// Prepare a repository for use: clone/fetch the main repo, then set up a
+/// per-ref worktree so concurrent users on different refs never conflict.
+/// Returns the path to the worktree that the agent should operate in.
 pub async fn prepare_repo(
     repo_url: &str,
     project_name: &str,
     git_ref: &str,
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-) -> Result<(), String> {
-    // 1. Clone or fetch latest
-    let result = git_clone_or_update(repo_url, project_name, progress_tx).await;
+) -> Result<PathBuf, String> {
+    // 1. Clone or fetch latest into the main repo dir
+    let result = git_clone_or_update(repo_url, project_name, progress_tx.clone()).await;
     let lower = result.to_lowercase();
     if lower.contains("failed") || lower.contains("error") || lower.contains("timed out") {
         return Err(result);
     }
 
-    // 2. Checkout the requested ref
-    let result = git_checkout(project_name, git_ref).await;
-    if result.starts_with("checkout failed") || result.starts_with("checkout error") || result.starts_with("Repo '") {
-        return Err(result);
+    let main_repo = repo_path(project_name);
+    let worktree = worktree_path(project_name, git_ref);
+    let ssh_cmd = git_ssh_command();
+
+    // 2. Create worktree for this ref if it doesn't exist yet (serialized per ref)
+    if let Some(ref tx) = progress_tx {
+        let _ = tx.send("正在准备工作目录…".to_string());
+    }
+    let _wt_guard = get_worktree_lock(project_name, git_ref).lock_owned().await;
+    if !worktree.exists() {
+        // Try the ref directly first (works for tags and local refs),
+        // then fall back to origin/<ref> for remote branches.
+        let candidates = [git_ref.to_string(), format!("origin/{git_ref}")];
+        let mut last_err = String::new();
+        let mut created = false;
+        for candidate in &candidates {
+            let out = Command::new("git")
+                .args([
+                    "-C", main_repo.to_str().unwrap(),
+                    "worktree", "add", "--detach",
+                    worktree.to_str().unwrap(),
+                    candidate,
+                ])
+                .env("GIT_SSH_COMMAND", &ssh_cmd)
+                .output()
+                .await;
+            match out {
+                Ok(o) if o.status.success() => { created = true; break; }
+                Ok(_) if worktree.exists() => { created = true; break; }
+                Ok(o) => { last_err = String::from_utf8_lossy(&o.stderr).to_string(); }
+                Err(e) => { last_err = e.to_string(); }
+            }
+        }
+        if !created && !worktree.exists() {
+            return Err(format!("worktree add failed: {last_err}"));
+        }
     }
 
-    // 3. Pull only if it's a branch (tags are immutable, no pull needed)
-    let repo = repo_path(project_name);
-    let ssh_cmd = git_ssh_command();
+    // 3. For branches (not tags), advance the worktree to the latest fetched commit
     let is_tag = Command::new("git")
         .args([
-            "-C", repo.to_str().unwrap(),
+            "-C", main_repo.to_str().unwrap(),
             "show-ref", "--verify", "--quiet",
             &format!("refs/tags/{git_ref}"),
         ])
@@ -378,17 +444,25 @@ pub async fn prepare_repo(
         .unwrap_or(false);
 
     if !is_tag {
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.send(format!("正在更新分支 {git_ref}…"));
+        }
         let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(30),
             Command::new("git")
-                .args(["-C", repo.to_str().unwrap(), "pull", "--ff-only", "origin", git_ref])
+                .args([
+                    "-C", worktree.to_str().unwrap(),
+                    "reset", "--hard",
+                    &format!("origin/{git_ref}"),
+                ])
                 .env("GIT_SSH_COMMAND", &ssh_cmd)
                 .output(),
         )
         .await;
     }
 
-    Ok(())
+    update_last_accessed(project_name);
+    Ok(worktree)
 }
 
 pub async fn git_list_tags(project_name: &str) -> String {
@@ -411,20 +485,19 @@ pub async fn git_list_tags(project_name: &str) -> String {
     }
 }
 
-pub async fn run_shell(project_name: &str, command: &str) -> String {
+pub async fn run_shell(work_dir: &std::path::Path, command: &str) -> String {
     if let Some(pat) = check_dangerous(command) {
         return format!("Blocked: command contains dangerous pattern '{pat}'. Use read-only commands only.");
     }
-    let repo = repo_path(project_name);
-    if !repo.exists() {
-        return format!("Repo '{project_name}' not found locally. Run git_clone_or_update first.");
+    if !work_dir.exists() {
+        return format!("Working directory not found: {}", work_dir.display());
     }
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         Command::new("sh")
             .arg("-c")
             .arg(command)
-            .current_dir(&repo)
+            .current_dir(work_dir)
             .output(),
     )
     .await;

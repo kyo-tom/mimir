@@ -8,6 +8,12 @@ export interface ToolCall {
   expanded: boolean
 }
 
+// One segment = one LLM call's output (text before tools + the tools themselves)
+export interface Segment {
+  text: string       // text the model emitted before calling tools in this turn
+  tools: ToolCall[]  // tools called in this LLM turn
+}
+
 export interface ChatTurn {
   id: string
   type: 'user' | 'assistant' | 'error'
@@ -15,14 +21,14 @@ export interface ChatTurn {
   projectName?: string
   gitRef?: string
   question?: string
-  // tool calls (shared between user and assistant rendering)
-  toolCalls?: ToolCall[]
-  toolsDone?: boolean
-  // assistant turn
-  answer?: string
+  // assistant turn — segment model (one segment per LLM call)
+  segments?: Segment[]    // finalized segments
+  liveText?: string       // text being streamed in the current LLM turn
+  liveTools?: ToolCall[]  // tools executing in the current LLM turn
   streaming?: boolean
-  llmStartedAt?: number
+  prepStatus?: string
   isWaitingLlm?: boolean
+  llmStartedAt?: number
   // error
   errorText?: string
 }

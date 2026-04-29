@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedSender;
 
 // ── LlmConfig ─────────────────────────────────────────────────────────────────
 
@@ -46,6 +48,7 @@ pub trait LlmClient: Send + Sync {
         messages: &'a [Value],
         tools: &'a [Value],
         system: &'a str,
+        event_tx: Option<UnboundedSender<Value>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LlmResponse>> + Send + 'a>>;
 }
 
@@ -202,19 +205,21 @@ impl LlmClient for AnthropicClient {
         messages: &'a [Value],
         tools: &'a [Value],
         system: &'a str,
+        event_tx: Option<UnboundedSender<Value>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LlmResponse>> + Send + 'a>> {
         Box::pin(async move {
             let body = json!({
                 "model": self.model,
                 "max_tokens": 32000,
                 "thinking": {"type": "adaptive"},
+                "stream": true,
                 "system": system,
                 "tools": tools,
                 "messages": messages
             });
 
             let url = format!("{}/v1/messages", self.base_url);
-            tracing::info!(url = %url, model = %self.model, "Calling Anthropic API");
+            tracing::info!(url = %url, model = %self.model, "Calling Anthropic API (streaming)");
             let resp = self
                 .client
                 .post(&url)
@@ -229,28 +234,119 @@ impl LlmClient for AnthropicClient {
                 anyhow::bail!("Anthropic API error {status}: {text}");
             }
 
-            let data: Value = resp.json().await.context("Failed to parse Anthropic response")?;
+            struct BlockAcc {
+                block_type: String,
+                text: String,
+                id: String,
+                name: String,
+                json_buf: String,
+            }
 
-            let mut content = Vec::new();
-            if let Some(blocks) = data["content"].as_array() {
-                for block in blocks {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            let text = block["text"].as_str().unwrap_or("").to_string();
-                            content.push(ContentBlock::Text(TextBlock { text }));
+            let mut blocks: Vec<Option<BlockAcc>> = Vec::new();
+            let mut stop_reason = "end_turn".to_string();
+            let mut byte_buf: Vec<u8> = Vec::new();
+
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_result) = stream.next().await {
+                let chunk = chunk_result.context("Stream read error")?;
+                byte_buf.extend_from_slice(&chunk);
+
+                loop {
+                    let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') else { break };
+                    let line_bytes: Vec<u8> = byte_buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let line = line.trim_end_matches(|c| c == '\n' || c == '\r');
+
+                    let Some(data) = line.strip_prefix("data: ") else { continue };
+                    if data == "[DONE]" { continue; }
+                    let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
+
+                    match event["type"].as_str() {
+                        Some("content_block_start") => {
+                            let idx = event["index"].as_u64().unwrap_or(0) as usize;
+                            let cb = &event["content_block"];
+                            let block_type = cb["type"].as_str().unwrap_or("").to_string();
+                            let id = cb["id"].as_str().unwrap_or("").to_string();
+                            let name = cb["name"].as_str().unwrap_or("").to_string();
+                            if block_type == "thinking" {
+                                tracing::info!("Thinking block started");
+                            }
+                            while blocks.len() <= idx { blocks.push(None); }
+                            blocks[idx] = Some(BlockAcc {
+                                block_type,
+                                text: String::new(),
+                                id,
+                                name,
+                                json_buf: String::new(),
+                            });
                         }
-                        Some("tool_use") => {
-                            let id = block["id"].as_str().unwrap_or("").to_string();
-                            let name = block["name"].as_str().unwrap_or("").to_string();
-                            let input = block["input"].clone();
-                            content.push(ContentBlock::ToolUse(ToolUseBlock { id, name, input }));
+                        Some("content_block_delta") => {
+                            let idx = event["index"].as_u64().unwrap_or(0) as usize;
+                            let delta = &event["delta"];
+                            if let Some(Some(blk)) = blocks.get_mut(idx) {
+                                match delta["type"].as_str() {
+                                    Some("text_delta") => {
+                                        if let Some(chunk) = delta["text"].as_str() {
+                                            blk.text.push_str(chunk);
+                                            if let Some(ref tx) = event_tx {
+                                                let _ = tx.send(json!({"type": "text_delta", "text": chunk}));
+                                            }
+                                        }
+                                    }
+                                    Some("thinking_delta") => {
+                                        if let Some(chunk) = delta["thinking"].as_str() {
+                                            blk.text.push_str(chunk);
+                                        }
+                                    }
+                                    Some("input_json_delta") => {
+                                        if let Some(partial) = delta["partial_json"].as_str() {
+                                            blk.json_buf.push_str(partial);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some("content_block_stop") => {
+                            let idx = event["index"].as_u64().unwrap_or(0) as usize;
+                            if let Some(Some(blk)) = blocks.get(idx) {
+                                if blk.block_type == "thinking" {
+                                    tracing::info!(len = blk.text.len(), "Thinking block completed");
+                                }
+                            }
+                        }
+                        Some("message_delta") => {
+                            if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                                stop_reason = reason.to_string();
+                            }
                         }
                         _ => {}
                     }
                 }
             }
 
-            let stop_reason = data["stop_reason"].as_str().unwrap_or("end_turn").to_string();
+            let mut content = Vec::new();
+            for blk_opt in blocks {
+                if let Some(blk) = blk_opt {
+                    match blk.block_type.as_str() {
+                        "text" if !blk.text.is_empty() => {
+                            content.push(ContentBlock::Text(TextBlock { text: blk.text }));
+                        }
+                        "tool_use" => {
+                            let input: Value = serde_json::from_str(&blk.json_buf)
+                                .unwrap_or(Value::Object(Default::default()));
+                            content.push(ContentBlock::ToolUse(ToolUseBlock {
+                                id: blk.id,
+                                name: blk.name,
+                                input,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            tracing::info!(stop_reason = %stop_reason, text_blocks = content.iter().filter(|b| matches!(b, ContentBlock::Text(_))).count(), tool_blocks = content.iter().filter(|b| matches!(b, ContentBlock::ToolUse(_))).count(), "Anthropic stream complete");
 
             if stop_reason == "max_tokens" {
                 anyhow::bail!("回答被截断：模型输出超出 max_tokens 限制，请尝试缩短问题或减少上下文。");
@@ -306,6 +402,7 @@ impl LlmClient for OpenAiClient {
         messages: &'a [Value],
         tools: &'a [Value],
         system: &'a str,
+        event_tx: Option<UnboundedSender<Value>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LlmResponse>> + Send + 'a>> {
         Box::pin(async move {
             let mut openai_msgs = vec![json!({"role": "system", "content": system})];
@@ -316,10 +413,12 @@ impl LlmClient for OpenAiClient {
                 "model": self.model,
                 "messages": openai_msgs,
                 "tools": if openai_tools.is_empty() { Value::Null } else { Value::Array(openai_tools) },
-                "tool_choice": if tools.is_empty() { Value::Null } else { json!("auto") }
+                "tool_choice": if tools.is_empty() { Value::Null } else { json!("auto") },
+                "stream": true
             });
 
             let url = format!("{}/v1/chat/completions", self.base_url);
+            tracing::info!(url = %url, model = %self.model, "Calling OpenAI API (streaming)");
             let resp = self
                 .client
                 .post(&url)
@@ -334,30 +433,87 @@ impl LlmClient for OpenAiClient {
                 anyhow::bail!("OpenAI API error {status}: {text}");
             }
 
-            let data: Value = resp.json().await.context("Failed to parse OpenAI response")?;
-            let msg = &data["choices"][0]["message"];
+            // SSE streaming: accumulate text and tool call deltas
+            let mut text_buf = String::new();
+            // tool_calls[index] -> (id, name, json_buf)
+            let mut tool_calls: Vec<(String, String, String)> = Vec::new();
+            let mut finish_reason = String::new();
+            let mut byte_buf: Vec<u8> = Vec::new();
+
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_result) = stream.next().await {
+                let chunk = chunk_result.context("OpenAI stream read error")?;
+                byte_buf.extend_from_slice(&chunk);
+
+                loop {
+                    let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') else { break };
+                    let line_bytes: Vec<u8> = byte_buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let line = line.trim_end_matches(|c| c == '\n' || c == '\r');
+
+                    let Some(data) = line.strip_prefix("data: ") else { continue };
+                    if data == "[DONE]" { continue; }
+                    let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
+
+                    let choice = &event["choices"][0];
+                    let delta = &choice["delta"];
+
+                    // Accumulate text content
+                    if let Some(text_chunk) = delta["content"].as_str() {
+                        if !text_chunk.is_empty() {
+                            text_buf.push_str(text_chunk);
+                            if let Some(ref tx) = event_tx {
+                                let _ = tx.send(json!({"type": "text_delta", "text": text_chunk}));
+                            }
+                        }
+                    }
+
+                    // Accumulate tool call deltas
+                    if let Some(tc_deltas) = delta["tool_calls"].as_array() {
+                        for tc in tc_deltas {
+                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                            while tool_calls.len() <= idx {
+                                tool_calls.push((String::new(), String::new(), String::new()));
+                            }
+                            if let Some(id) = tc["id"].as_str() {
+                                tool_calls[idx].0 = id.to_string();
+                            }
+                            if let Some(name) = tc["function"]["name"].as_str() {
+                                tool_calls[idx].1 = name.to_string();
+                            }
+                            if let Some(args) = tc["function"]["arguments"].as_str() {
+                                tool_calls[idx].2.push_str(args);
+                            }
+                        }
+                    }
+
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        if !reason.is_empty() && reason != "null" {
+                            finish_reason = reason.to_string();
+                        }
+                    }
+                }
+            }
+
             let mut content = Vec::new();
-
-            if let Some(text) = msg["content"].as_str() {
-                if !text.is_empty() {
-                    content.push(ContentBlock::Text(TextBlock { text: text.to_string() }));
-                }
+            if !text_buf.is_empty() {
+                content.push(ContentBlock::Text(TextBlock { text: text_buf }));
+            }
+            for (id, name, json_buf) in tool_calls {
+                let input: Value = serde_json::from_str(&json_buf)
+                    .unwrap_or(Value::Object(Default::default()));
+                content.push(ContentBlock::ToolUse(ToolUseBlock { id, name, input }));
             }
 
-            let has_tool_calls = msg["tool_calls"].is_array();
-            if let Some(tool_calls) = msg["tool_calls"].as_array() {
-                for tc in tool_calls {
-                    let id = tc["id"].as_str().unwrap_or("").to_string();
-                    let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
-                    let input: Value = tc["function"]["arguments"]
-                        .as_str()
-                        .and_then(|s| serde_json::from_str(s).ok())
-                        .unwrap_or(Value::Object(Default::default()));
-                    content.push(ContentBlock::ToolUse(ToolUseBlock { id, name, input }));
-                }
+            let has_tools = content.iter().any(|b| matches!(b, ContentBlock::ToolUse(_)));
+            let stop_reason = if has_tools || finish_reason == "tool_calls" {
+                "tool_use"
+            } else {
+                "end_turn"
             }
+            .to_string();
 
-            let stop_reason = if has_tool_calls { "tool_use" } else { "end_turn" }.to_string();
+            tracing::info!(stop_reason = %stop_reason, "OpenAI stream complete");
             Ok(LlmResponse { content, stop_reason })
         })
     }

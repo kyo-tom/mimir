@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import type { ChatTurn, HistoryItem, HistorySession, WsEvent, ToolCall } from './types'
+import type { ChatTurn, Segment, HistoryItem, HistorySession, WsEvent, ToolCall } from './types'
 import Sidebar from './components/Sidebar'
 import ChatView from './components/ChatView'
 import InputBox from './components/InputBox'
@@ -48,11 +48,11 @@ export default function App() {
   const currentAssistantId = useRef<string | null>(null)
   const pendingCacheHits = useRef<Set<string>>(new Set())
   const tokenRef = useRef(token)
+  const isLoadingRef = useRef(false)
 
-  // Keep tokenRef in sync
-  useEffect(() => {
-    tokenRef.current = token
-  }, [token])
+  // Keep refs in sync with state
+  useEffect(() => { tokenRef.current = token }, [token])
+  useEffect(() => { isLoadingRef.current = isLoading }, [isLoading])
 
   function handleLogin(newToken: string, newUsername: string) {
     localStorage.setItem(TOKEN_KEY, newToken)
@@ -149,9 +149,8 @@ export default function App() {
       {
         id: makeId(),
         type: 'assistant' as const,
-        answer: item.answer,
+        segments: [{ text: item.answer, tools: [] }],
         streaming: false,
-        toolsDone: true,
       },
     ])
     setTurns(newTurns)
@@ -171,7 +170,7 @@ export default function App() {
         if (t.id !== assistantId || t.type !== 'assistant') return t
         return {
           ...t,
-          toolCalls: (t.toolCalls || []).map((tc) =>
+          liveTools: (t.liveTools || []).map((tc) =>
             tc.id === toolId ? updater(tc) : tc,
           ),
         }
@@ -215,9 +214,9 @@ export default function App() {
     const assistantTurn: ChatTurn = {
       id: assistantId,
       type: 'assistant',
-      toolCalls: [],
-      toolsDone: false,
-      answer: '',
+      segments: [],
+      liveText: '',
+      liveTools: [],
       streaming: true,
     }
     setTurns((prev) => [...prev, userTurn, assistantTurn])
@@ -243,38 +242,40 @@ export default function App() {
       const ev: WsEvent = JSON.parse(e.data)
       const aid = currentAssistantId.current!
 
-      if (ev.type === 'llm_start') {
-        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: true, llmStartedAt: Date.now() }))
+      // Helper: flush live content into a finalized segment
+      function flushLive(t: ChatTurn): ChatTurn {
+        const hasContent = !!(t.liveText || t.liveTools?.length)
+        if (!hasContent) return t
+        const seg: Segment = { text: t.liveText || '', tools: t.liveTools || [] }
+        return { ...t, segments: [...(t.segments || []), seg], liveText: '', liveTools: [] }
+      }
+
+      if (ev.type === 'progress') {
+        updateTurn(aid, (t) => ({ ...t, prepStatus: ev.text }))
+      } else if (ev.type === 'llm_start') {
+        // Finalize the previous LLM turn's content into a segment, start fresh
+        updateTurn(aid, (t) => ({
+          ...flushLive(t),
+          prepStatus: undefined,
+          isWaitingLlm: true,
+          llmStartedAt: Date.now(),
+        }))
       } else if (ev.type === 'tool_start') {
-        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: false }))
         const newTool: ToolCall = {
-          id: ev.id,
-          tool: ev.tool,
-          input: ev.input,
-          cmd_kind: ev.cmd_kind,
-          status: 'pending',
-          expanded: true,
+          id: ev.id, tool: ev.tool, input: ev.input, cmd_kind: ev.cmd_kind,
+          status: 'pending', expanded: true,
         }
-        setTurns((prev) =>
-          prev.map((t) => {
-            if (t.id !== aid || t.type !== 'assistant') return t
-            return { ...t, toolCalls: [...(t.toolCalls || []), newTool] }
-          }),
-        )
+        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: false, liveTools: [...(t.liveTools || []), newTool] }))
       } else if (ev.type === 'tool_cache_hit') {
         pendingCacheHits.current.add(ev.id)
       } else if (ev.type === 'tool_end') {
         const isCached = pendingCacheHits.current.has(ev.id)
         pendingCacheHits.current.delete(ev.id)
-        updateToolCall(aid, ev.id, (tc) => ({
-          ...tc,
-          status: isCached ? 'cached' : 'done',
-          result: ev.result,
-        }))
+        updateToolCall(aid, ev.id, (tc) => ({ ...tc, status: isCached ? 'cached' : 'done', result: ev.result }))
       } else if (ev.type === 'text_delta') {
-        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: false, answer: (t.answer || '') + ev.text }))
+        updateTurn(aid, (t) => ({ ...t, isWaitingLlm: false, liveText: (t.liveText || '') + ev.text }))
       } else if (ev.type === 'done') {
-        updateTurn(aid, (t) => ({ ...t, streaming: false, toolsDone: true }))
+        updateTurn(aid, (t) => ({ ...flushLive(t), prepStatus: undefined, streaming: false, isWaitingLlm: false }))
         setIsLoading(false)
         wsRef.current = null
         loadHistory()
@@ -297,8 +298,27 @@ export default function App() {
     }
 
     ws.onclose = () => {
-      if (isLoading) {
+      if (isLoadingRef.current) {
         setIsLoading(false)
+        const aid = currentAssistantId.current
+        if (aid) {
+          setTurns((prev) =>
+            prev.map((t) => {
+              if (t.id !== aid || t.type !== 'assistant') return t
+              const hasContent = !!(t.liveText || t.liveTools?.length)
+              const seg = { text: t.liveText || '', tools: t.liveTools || [] }
+              return {
+                ...t,
+                prepStatus: undefined,
+                segments: hasContent ? [...(t.segments || []), seg] : (t.segments || []),
+                liveText: undefined,
+                liveTools: undefined,
+                streaming: false,
+                isWaitingLlm: false,
+              }
+            }),
+          )
+        }
       }
     }
   }
@@ -312,27 +332,36 @@ export default function App() {
     const aid = currentAssistantId.current
     if (aid) {
       setTurns((prev) =>
-        prev.map((t) =>
-          t.id === aid && t.type === 'assistant'
-            ? { ...t, streaming: false, toolsDone: true }
-            : t,
-        ),
+        prev.map((t) => {
+          if (t.id !== aid || t.type !== 'assistant') return t
+          const hasContent = !!(t.liveText || t.liveTools?.length)
+          const seg = { text: t.liveText || '', tools: t.liveTools || [] }
+          return {
+            ...t,
+            prepStatus: undefined,
+            segments: hasContent ? [...(t.segments || []), seg] : (t.segments || []),
+            liveText: undefined,
+            liveTools: undefined,
+            streaming: false,
+            isWaitingLlm: false,
+          }
+        }),
       )
     }
   }
 
   async function handleDeleteSession(sessionId: string) {
-    await authFetch(`/api/history/session/${sessionId}`, { method: 'DELETE' })
-    setHistory((prev) => prev.filter((item) => item.session_id !== sessionId))
+    const r = await authFetch(`/api/history/session/${sessionId}`, { method: 'DELETE' })
+    if (r?.ok) setHistory((prev) => prev.filter((item) => item.session_id !== sessionId))
   }
 
   async function handlePinSession(sessionId: string, pinned: boolean) {
-    await authFetch(`/api/history/session/${sessionId}/pin`, {
+    const r = await authFetch(`/api/history/session/${sessionId}/pin`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pinned }),
     })
-    setHistory((prev) => prev.map((item) => item.session_id === sessionId ? { ...item, pinned } : item))
+    if (r?.ok) setHistory((prev) => prev.map((item) => item.session_id === sessionId ? { ...item, pinned } : item))
   }
 
   async function handleClear() {

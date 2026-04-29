@@ -151,19 +151,15 @@ pub async fn delete_session(pool: &SqlitePool, session_id: &str, user_id: i64) -
 }
 
 pub async fn get_user_stats(pool: &SqlitePool, user_id: i64) -> Result<(i64, i64)> {
-    let row = sqlx::query("SELECT COUNT(*) as cnt FROM history WHERE user_id = ?")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await?;
-    let question_count: i64 = row.get("cnt");
-
-    let row2 = sqlx::query("SELECT login_count FROM users WHERE id = ?")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await?;
-    let login_count: i64 = row2.get("login_count");
-
-    Ok((question_count, login_count))
+    let row = sqlx::query(
+        "SELECT (SELECT COUNT(*) FROM history WHERE user_id = ?) as question_count, \
+         login_count FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((row.get("question_count"), row.get("login_count")))
 }
 
 pub async fn set_session_pinned(

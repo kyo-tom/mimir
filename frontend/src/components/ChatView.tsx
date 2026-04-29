@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { marked } from 'marked'
+import DOMPurify from 'dompurify'
 import { AlertCircle } from 'lucide-react'
-import type { ChatTurn } from '../types'
+import type { ChatTurn, ToolCall } from '../types'
 import ToolBlock from './ToolBlock'
 
 marked.setOptions({ breaks: true, gfm: true })
@@ -53,8 +54,60 @@ function ThinkingIndicator({ startedAt }: { startedAt?: number }) {
   )
 }
 
+function parseHtml(text: string): string {
+  return DOMPurify.sanitize(marked.parse(text) as string)
+}
+
+type RenderItem =
+  | { kind: 'text'; content: string; isLive?: boolean }
+  | { kind: 'tools'; tools: ToolCall[]; isDone: boolean }
+
+/** Build a flat render list:
+ *  - Each preamble text is rendered when encountered
+ *  - All tools between two texts are merged into ONE ToolBlock
+ *  - Live tools from the current round are appended to the pending group
+ *  - Live text (final answer being streamed) comes last
+ */
+function buildRenderItems(turn: ChatTurn): RenderItem[] {
+  const items: RenderItem[] = []
+  let pendingTools: ToolCall[] = []
+
+  for (const seg of (turn.segments || [])) {
+    const text = seg.text.trim()
+    if (text) {
+      // Flush accumulated tools before the new text — they're done (text followed them)
+      if (pendingTools.length > 0) {
+        items.push({ kind: 'tools', tools: [...pendingTools], isDone: true })
+        pendingTools = []
+      }
+      items.push({ kind: 'text', content: text })
+    }
+    pendingTools.push(...seg.tools)
+  }
+
+  // Merge live tools into the pending group
+  if (turn.liveTools?.length) {
+    pendingTools.push(...turn.liveTools)
+  }
+
+  // Flush remaining tools — done only if LLM is already outputting text or the whole turn finished
+  if (pendingTools.length > 0) {
+    const isDone = !turn.streaming || !!turn.liveText
+    items.push({ kind: 'tools', tools: pendingTools, isDone })
+  }
+
+  // Live text (final answer being streamed)
+  if (turn.liveText) {
+    items.push({ kind: 'text', content: turn.liveText, isLive: true })
+  }
+
+  return items
+}
+
 function AssistantTurn({ turn }: { turn: ChatTurn }) {
-  const html = turn.answer ? (marked.parse(turn.answer) as string) : ''
+  const items = buildRenderItems(turn)
+  const isEmpty =
+    items.length === 0 && !turn.isWaitingLlm && !turn.prepStatus && !turn.streaming
 
   return (
     <div className="flex gap-4 animate-fade-in">
@@ -70,29 +123,36 @@ function AssistantTurn({ turn }: { turn: ChatTurn }) {
           助手回答
         </p>
 
-        {/* Tool block */}
-        {turn.toolCalls && turn.toolCalls.length > 0 && (
-          <div className="mb-4">
-            <ToolBlock tools={turn.toolCalls} isDone={!!turn.toolsDone} />
+        {/* Prep indicator */}
+        {turn.prepStatus && !turn.isWaitingLlm && (
+          <div className="cursor-blink text-stone-400 text-sm mb-3">
+            {turn.prepStatus}
           </div>
         )}
 
-        {/* Thinking indicator — shown whenever LLM is being called */}
+        {items.map((item, i) =>
+          item.kind === 'text' ? (
+            <div
+              key={i}
+              className={`prose-mimir mb-3 ${item.isLive && turn.streaming ? 'cursor-blink' : ''}`}
+              dangerouslySetInnerHTML={{ __html: parseHtml(item.content) }}
+            />
+          ) : (
+            <div key={i} className="mb-4">
+              <ToolBlock
+                tools={item.tools}
+                isDone={item.isDone}
+              />
+            </div>
+          )
+        )}
+
+        {/* Thinking indicator */}
         {turn.isWaitingLlm && (
-          <div className={turn.toolCalls?.length ? 'mt-3' : ''}>
-            <ThinkingIndicator startedAt={turn.llmStartedAt} />
-          </div>
+          <ThinkingIndicator startedAt={turn.llmStartedAt} />
         )}
 
-        {/* Answer */}
-        {turn.answer ? (
-          <div
-            className={`prose-mimir ${turn.streaming ? 'cursor-blink' : ''}`}
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
-        ) : !turn.streaming && !turn.isWaitingLlm && !turn.toolCalls?.length ? (
-          <p className="text-sm text-stone-300">（未收到回答）</p>
-        ) : null}
+        {isEmpty && <p className="text-sm text-stone-300">（未收到回答）</p>}
       </div>
     </div>
   )
@@ -113,9 +173,16 @@ function ErrorTurn({ turn }: { turn: ChatTurn }) {
 
 export default function ChatView({ turns }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null)
+  const prevLenRef = useRef(0)
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    const newTurnAdded = turns.length > prevLenRef.current
+    prevLenRef.current = turns.length
+    // Smooth scroll only when a new turn is added; instant scroll during streaming
+    bottomRef.current?.scrollIntoView({
+      behavior: newTurnAdded ? 'smooth' : 'instant',
+      block: 'end',
+    })
   }, [turns])
 
   if (turns.length === 0) {

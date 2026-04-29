@@ -124,6 +124,7 @@ pub struct AgentParams {
     pub question: String,
     pub initial_messages: Option<Vec<Value>>,
     pub llm_config: LlmConfig,
+    pub work_dir: std::path::PathBuf,
 }
 
 /// Run the agentic loop, sending events to `event_tx`.
@@ -151,6 +152,7 @@ async fn run_agent_inner(
     event_tx: &UnboundedSender<Value>,
     shell_cache: Option<&ShellCache>,
 ) -> anyhow::Result<Vec<Value>> {
+    let work_dir = params.work_dir.clone();
     let client = create_client_from_config(&params.llm_config);
     let tool_defs = tools::tool_definitions();
 
@@ -173,28 +175,60 @@ async fn run_agent_inner(
     loop {
         let trimmed = apply_tool_result_budget(&messages);
         let _ = event_tx.send(json!({"type": "llm_start"}));
-        let response = client.chat(&trimmed, &tool_defs, SYSTEM_PROMPT.as_str()).await?;
+        let response = {
+            let mut attempt = 0u32;
+            loop {
+                match client.chat(&trimmed, &tool_defs, SYSTEM_PROMPT.as_str(), Some(event_tx.clone())).await {
+                    Ok(r) => {
+                        let has_text = r.content.iter().any(|b| matches!(b, ContentBlock::Text(_)));
+                        let has_tools = r.content.iter().any(|b| matches!(b, ContentBlock::ToolUse(_)));
+                        // Thinking-only response: model consumed all tokens thinking, no answer produced
+                        if r.stop_reason == "end_turn" && !has_text && !has_tools && attempt < 2 {
+                            attempt += 1;
+                            tracing::warn!("LLM returned thinking-only response (no text), retrying ({attempt}/2)");
+                            let _ = event_tx.send(json!({
+                                "type": "progress",
+                                "text": format!("模型未生成回答，正在重试（{attempt}/2）…")
+                            }));
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            continue;
+                        }
+                        break r;
+                    }
+                    Err(e) if attempt < 2 => {
+                        attempt += 1;
+                        tracing::warn!("LLM request failed, retrying ({attempt}/2): {e:#}");
+                        let _ = event_tx.send(json!({
+                            "type": "progress",
+                            "text": format!("网络异常，正在重试（{attempt}/2）…")
+                        }));
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
 
         let tool_use_blocks: Vec<_> = response
             .content
             .iter()
             .filter_map(|b| if let ContentBlock::ToolUse(t) = b { Some(t) } else { None })
+            .filter(|t| !t.name.is_empty() && t.name != "null")
             .collect();
 
+        let text_preview: String = response.content.iter()
+            .filter_map(|b| if let ContentBlock::Text(t) = b { Some(t.text.chars().take(200).collect::<String>()) } else { None })
+            .collect::<Vec<_>>()
+            .join(" | ");
         tracing::info!(
             stop_reason = %response.stop_reason,
             tool_calls = tool_use_blocks.len(),
+            text_blocks = response.content.iter().filter(|b| matches!(b, ContentBlock::Text(_))).count(),
+            text_preview = %text_preview,
             "LLM response"
         );
 
-        // Emit text only on final turn (no tool calls)
-        if tool_use_blocks.is_empty() {
-            for block in &response.content {
-                if let ContentBlock::Text(t) = block {
-                    let _ = event_tx.send(json!({"type": "text_delta", "text": t.text}));
-                }
-            }
-        }
+        // Text is now streamed in real-time by the LLM client
 
         let assistant_content: Vec<Value> = response
             .content
@@ -211,7 +245,7 @@ async fn run_agent_inner(
             .collect();
         messages.push(json!({"role": "assistant", "content": assistant_content}));
 
-        if response.stop_reason == "end_turn" || tool_use_blocks.is_empty() {
+        if tool_use_blocks.is_empty() {
             break;
         }
 
@@ -256,7 +290,8 @@ async fn run_agent_inner(
             let name = tb.name.clone();
             let input = tb.input.clone();
             let id = tb.id.clone();
-            uncached_futs.push(async move { (id, execute_single(&name, &input).await) });
+            let wd = work_dir.clone();
+            uncached_futs.push(async move { (id, execute_single(&name, &input, &wd).await) });
         }
 
         // Run uncached tools in parallel
@@ -300,16 +335,15 @@ async fn run_agent_inner(
     Ok(messages)
 }
 
-async fn execute_single(name: &str, input: &Value) -> String {
+async fn execute_single(name: &str, input: &Value, work_dir: &std::path::Path) -> String {
     match name {
         "git_list_tags" => {
             let project_name = input["project_name"].as_str().unwrap_or("");
             tools::git_list_tags(project_name).await
         }
         "run_shell" => {
-            let project_name = input["project_name"].as_str().unwrap_or("");
             let command = input["command"].as_str().unwrap_or("");
-            tools::run_shell(project_name, command).await
+            tools::run_shell(work_dir, command).await
         }
         _ => format!("Unknown tool: {name}"),
     }

@@ -512,7 +512,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     }
 
     // Prepare repository: clone/fetch + checkout + pull (with live progress)
-    {
+    let work_dir = {
         let (prep_tx, mut prep_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let prep_fut = crate::tools::prepare_repo(&repo_url, &project_name, &git_ref, Some(prep_tx));
         tokio::pin!(prep_fut);
@@ -533,13 +533,16 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                 }
             }
         };
-        if let Err(e) = prep_result {
-            let _ = socket.send(Message::Text(
-                json!({"type": "error", "text": e}).to_string().into(),
-            )).await;
-            return;
+        match prep_result {
+            Ok(dir) => dir,
+            Err(e) => {
+                let _ = socket.send(Message::Text(
+                    json!({"type": "error", "text": e}).to_string().into(),
+                )).await;
+                return;
+            }
         }
-    }
+    };
 
     // Extract session state; discard if git_ref changed (branch switch)
     let (initial_messages, shell_cache) = {
@@ -567,6 +570,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         question: question.clone(),
         initial_messages,
         llm_config,
+        work_dir,
     };
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -577,19 +581,34 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
         run_agent(params, event_tx, Some(cache)).await
     });
 
-    // Forward events to WebSocket, accumulate answer
+    // Forward events to WebSocket; simultaneously watch for client disconnect.
+    // Without the select!, a long LLM thinking phase (no events) would block
+    // event_rx.recv() and delay detection of client closure by up to minutes.
     let mut answer_parts: Vec<String> = Vec::new();
     let mut client_disconnected = false;
-    while let Some(event) = event_rx.recv().await {
-        if event["type"].as_str() == Some("text_delta") {
-            if let Some(text) = event["text"].as_str() {
-                answer_parts.push(text.to_string());
+    loop {
+        tokio::select! {
+            Some(event) = event_rx.recv() => {
+                if event["type"].as_str() == Some("text_delta") {
+                    if let Some(text) = event["text"].as_str() {
+                        answer_parts.push(text.to_string());
+                    }
+                }
+                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                    client_disconnected = true;
+                    break;
+                }
+            }
+            msg = socket.recv() => {
+                // None means the client closed the connection
+                if msg.is_none() {
+                    client_disconnected = true;
+                    break;
+                }
             }
         }
-        if socket.send(Message::Text(event.to_string().into())).await.is_err() {
-            client_disconnected = true;
-            break;
-        }
+        // Stop looping once the agent channel is closed (agent finished)
+        if event_rx.is_closed() { break; }
     }
 
     // If client disconnected early, abort the agent and skip session save
